@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-27%2F27%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-55%2F55%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -65,7 +65,15 @@ On Kalshi, resting limit orders are held entirely as bids. A resting bid to buy 
 $$p_{\text{yes}}^{\text{synthetic}} = 1.00 - p_{\text{no}}$$
 
 For an event with $M$ mutually exclusive and collectively exhaustive outcomes $m \in \{0, 1, \dots, M-1\}$, a risk-free arbitrage exists if a basket of 1 YES contract across all $M$ outcomes can be acquired for less than $\$1.00$ net of taker fees:
-$$\sum_{m=0}^{M-1} \min \left( p_{m, \text{ask}} + \text{fee} \right) < 1.00$$
+$$\sum_{m=0}^{M-1} \min \left( p_{m, \text{ask}} + \text{fee}(p_{m, \text{ask}}) \right) < 1.00$$
+
+**Kalshi taker fee.** Kalshi's fee schedule (effective July 7, 2026) prices the general trading fee by contract price, not as a flat amount:
+$$\text{fee}(P) = M \cdot 0.07 \cdot P \, (1 - P) \quad \text{per contract}$$
+where $P$ is the canonical YES price and $M$ is the series fee multiplier (or an event override; `fee_multiplier` on `GET /series/<ticker>`, overrides via `GET /events/fee_changes`). The fee peaks at $0.0175 per contract at $P = 0.50$ and falls to $0.000693 at $0.01 or $0.99; a NO fill at $1 - P$ pays the same fee as a YES fill at $P$. All quadratic fee types (`quadratic`, `quadratic_with_maker_fees`, `quadratic_with_combo_maker_fees`) charge a liquidity taker this formula; `flat` and unknown types are not modelled and are skipped.
+
+**Rounding** ([docs.kalshi.com/getting_started/fee_rounding](https://docs.kalshi.com/getting_started/fee_rounding)). The LP uses the unrounded fee. After solving, each outcome is treated as one order across its price levels:
+$$\text{fill fee} = \lceil M \cdot 0.07 \cdot C \cdot P (1-P) \rceil_{\$0.000001}, \qquad \text{order outlay} = \Big\lceil \textstyle\sum (C \cdot P + \text{fill fee}) \Big\rceil_{\text{balance precision}}$$
+Total cost is the sum of order outlays (balance precision $0.01 for non-direct members, $0.0001 for direct members). This approximates Kalshi's per-fill rounding with per-order rebates. Profit and the hurdle are rechecked after rounding, and a trade that no longer clears either is rejected; cost may exceed the budget by at most one balance-precision step per outcome. Implemented in `fees.py`.
 
 ### 2. Convex Optimization Formulation (Linear Program)
 When order books have multi-tiered depth and non-uniform volume, the optimal contract allocations are solved via an epigraph LP.
@@ -75,16 +83,16 @@ $$z = \begin{bmatrix} x_0 & x_1 & \dots & x_{K-1} & t \end{bmatrix}^T$$
 where $x_k$ is the allocation for order book tier $k$, and $t$ is the guaranteed minimum gross payout across all outcomes.
 
 **Objective:**
-$$\min_{z} \quad \sum_{k=0}^{K-1} (p_k + \text{fee}) x_k - t \quad \iff \quad \max_{z} \quad \left( t - \text{Total Cost} \right)$$
+$$\min_{z} \quad \sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k - t \quad \iff \quad \max_{z} \quad \left( t - \text{Total Cost} \right)$$
 
 **Subject to:**
 1. **Payout Floors ($M$ outcome constraints):**
    $$t - \sum_{k \in \text{outcome } m} x_k \le 0 \quad \forall m \in \{0, \dots, M-1\}$$
 2. **Annualized Return on Capital (AROC) Hurdle Constraint:**
-   $$(1 + r \cdot \tau) \sum_{k=0}^{K-1} (p_k + \text{fee}) x_k - t \le 0$$
+   $$(1 + r \cdot \tau) \sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k - t \le 0$$
    where $r$ is the minimum required annual hurdle rate (e.g. 15%) and $\tau = \frac{\text{days to expiry}}{365}$.
 3. **Capital Budget Constraint:**
-   $$\sum_{k=0}^{K-1} (p_k + \text{fee}) x_k \le \text{Capital Cap}$$
+   $$\sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k \le \text{Capital Cap}$$
 4. **Volume Bounds:**
    $$0 \le x_k \le q_k, \quad t \ge 0$$
 
@@ -106,6 +114,7 @@ $$q_k^{\text{effective}} = q_k \cdot P(\text{survival}) \cdot \kappa_{\text{queu
 ```
 kalshi/
 ├── book.py             # Canonical L2 Limit Order Book with synthetic contract mapping
+├── fees.py             # Kalshi taker fee M*0.07*P*(1-P), order rounding, fee-setting resolution
 ├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
 ├── backtest.py         # Latency decay, queue haircut simulator & capacity curves
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
@@ -123,6 +132,7 @@ kalshi/
 │   ├── test_solver.py  # LP constraints, budget capping, state price tests
 │   ├── test_backtest.py# Latency decay and capacity curve monotonicity tests
 │   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests
+│   ├── test_fees.py    # Fee formula, rounding, fee types and event overrides
 │   └── test_recorder.py# Recorder (mocked client) and replay heading tests
 ├── requirements.txt    # Project dependencies
 └── README.md
@@ -155,7 +165,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (27 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (55 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -188,18 +198,21 @@ python3 main.py --mode replay
   Dataset:                 data/synthetic_replay_sp500.jsonl
   Snapshots Processed:     25
   Incomplete Skipped:      0
+  Unsupported Fee Type:    0 skipped
+  Fee Multiplier(s) Used:  1
+  Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Opportunities Detected:  8
   Trades Executed:         8
   Execution Fill Rate:     68.04% (Avg Latency Survival)
-  Total Capital Deployed:  $867.20
-  Cumulative Net PnL:      $51.34
-  Average Realized AROC:   21.11x (Annualized)
+  Total Capital Deployed:  $851.20
+  Cumulative Net PnL:      $26.51
+  Average Realized AROC:   10.70x (Annualized)
 ----------------------------------------------------------------------------
   Timestamp            |   Deployed |     Payout |    Net PnL |     AROC
   --------------------------------------------------------------------
-  2024-10-30 15:05:00  | $   119.03 | $   127.57 | $     8.55 |   26.21x
-  2024-10-30 15:06:00  | $   119.03 | $   127.57 | $     8.55 |   26.21x
-  2024-10-30 15:07:00  | $   119.03 | $   127.57 | $     8.55 |   26.21x
+  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
+  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
+  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
   ...
 ============================================================================
 ```
@@ -223,6 +236,8 @@ python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-2
 ```
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
+Fees: at the start of a recording the recorder fetches the series fee settings and any event fee override (with the same retries) and saves the values used in every snapshot as `fee_type`, `fee_multiplier` and `fee_source` (`"event_override"`, `"series"` or `"unavailable"`, with any error in `fee_error`). **Fee changes that take effect during a recording are not picked up.** Replay uses the saved values and never calls the network; if they are missing (as in the synthetic fixture and older recordings) it prints `fee multiplier: assumed 1.0; fee type: assumed quadratic`, and it skips and counts snapshots with an unsupported fee type. The live scanner fetches the series settings once per series and overrides once per event.
+
 #### D. Run Benchmark Simulation (Capacity Curve Analysis)
 Simulates an FOMC rate decision market and prints the diminishing marginal returns curve:
 ```bash
@@ -234,13 +249,14 @@ python3 main.py --mode benchmark
 ```text
     Budget Cap |   Deployed |    Net PnL |      AROC |  Marginal AROC
     --------------------------------------------------------------
-    $    25.00 | $    25.00 | $     2.32 |    16.95x |         16.95x
-    $    50.00 | $    50.00 | $     4.64 |    16.95x |         16.95x
-    $    75.00 | $    75.00 | $     6.74 |    16.40x |         15.30x
-    $   100.00 | $   100.00 | $     7.92 |    14.45x |          8.60x
-    $   150.00 | $   144.16 | $     8.93 |    11.31x |          4.18x
-    $   250.00 | $   144.16 | $     8.93 |    11.31x |          0.00x
+    $    25.00 | $    25.01 | $     1.57 |    11.45x |         11.45x
+    $    50.00 | $    50.01 | $     3.15 |    11.49x |         11.53x
+    $    75.00 | $    75.02 | $     4.58 |    11.15x |         10.46x
+    $   100.00 | $   100.02 | $     5.03 |     9.19x |          3.30x
+    $   150.00 | $   122.13 | $     5.44 |     8.14x |          3.38x
+    $   250.00 | $   122.13 | $     5.44 |     8.14x |          0.00x
 ```
+Deployed can exceed the budget cap by up to $0.01 per outcome because each order's outlay is rounded up to the cent after solving; the same rounding adds small wiggles to the marginal AROC column.
 
 ---
 
@@ -253,10 +269,12 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 27 unit tests verify:
+All 55 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
+* Kalshi taker fee at 0.01 / 0.50 / 0.99, YES/NO symmetry, multipliers, order-level rounding and the post-rounding profit and hurdle recheck.
+* Fee types (flat refused, missing assumed quadratic) and event fee overrides (applied, cleared, future, failed call).
 * Latency decay mathematical properties.
 * Kalshi JSON order book parsing and replay harness execution.
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).

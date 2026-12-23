@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
 from book import BookLevel
 from solver import solve_combinatorial_arbitrage
+from fees import DEFAULT_BALANCE_PRECISION, DEFAULT_FEE_TYPE
 
 
 @dataclass
@@ -13,9 +14,11 @@ class BacktestConfig:
     latency_ms: float = 30.0         # One-way wire + order processing delay
     half_life_ms: float = 45.0       # Empirical arbitrage decay half-life
     queue_haircut: float = 0.70      # Fill rate haircut for competing flow at front-of-queue
-    taker_fee: float = 0.005         # Exchange fee per contract (e.g., $0.005 on Kalshi)
+    fee_multiplier: float = 1.0      # Kalshi series/event fee multiplier M in M * 0.07 * P * (1 - P)
     days_to_expiry: float = 2.0      # Horizon to contract settlement
     annual_hurdle_rate: float = 0.15 # Minimum required annualized return (15%)
+    balance_precision: float = DEFAULT_BALANCE_PRECISION  # $0.01 non-direct, $0.0001 direct members
+    fee_type: Optional[str] = DEFAULT_FEE_TYPE            # quadratic variants only
 
     def __post_init__(self):
         if self.latency_ms < 0:
@@ -24,8 +27,10 @@ class BacktestConfig:
             raise ValueError(f"half_life_ms must be strictly positive, got {self.half_life_ms}")
         if not (0.0 <= self.queue_haircut <= 1.0):
             raise ValueError(f"queue_haircut must be in [0.0, 1.0], got {self.queue_haircut}")
-        if self.taker_fee < 0:
-            raise ValueError(f"taker_fee cannot be negative, got {self.taker_fee}")
+        if self.fee_multiplier < 0:
+            raise ValueError(f"fee_multiplier cannot be negative, got {self.fee_multiplier}")
+        if self.balance_precision <= 0:
+            raise ValueError(f"balance_precision must be positive, got {self.balance_precision}")
         if self.days_to_expiry <= 0:
             raise ValueError(f"days_to_expiry must be positive, got {self.days_to_expiry}")
 
@@ -63,10 +68,12 @@ def simulate_execution(
     result = solve_combinatorial_arbitrage(
         num_outcomes=num_outcomes,
         levels=haircut_levels,
-        fee_per_contract=config.taker_fee,
+        fee_multiplier=config.fee_multiplier,
         days_to_expiry=config.days_to_expiry,
         annual_hurdle_rate=config.annual_hurdle_rate,
         max_capital=capital_cap,
+        balance_precision=config.balance_precision,
+        fee_type=config.fee_type,
     )
 
     if not result["arbitrage_found"]:

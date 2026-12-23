@@ -3,17 +3,20 @@ feed.py: Kalshi public API adapter (live market data), order book parser,
 snapshot recorder, and snapshot replay engine.
 """
 from dataclasses import dataclass
+import dataclasses
 from datetime import datetime, timezone
 from typing import Callable, List, Dict, Any, Optional, Set, Tuple
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 
 from book import OrderBook
 from solver import solve_combinatorial_arbitrage
 from backtest import BacktestConfig, simulate_execution
+from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
 
 
 class KalshiHTTPError(RuntimeError):
@@ -75,6 +78,30 @@ class KalshiPublicClient:
         """Fetches full metadata and nested market tickers for a specific event."""
         data = self._get(f"/events/{event_ticker}?with_nested_markets=true")
         return data.get("event", {})
+
+    def get_series(self, series_ticker: str) -> Dict[str, Any]:
+        """Fetches series metadata, including fee_type and fee_multiplier."""
+        data = self._get(f"/series/{series_ticker}")
+        series = data.get("series")
+        if not series:
+            raise ValueError(f"Series response for {series_ticker} had no series data")
+        return series
+
+    def get_event_fee_changes(self, event_ticker: str, max_pages: int = 100) -> List[Dict[str, Any]]:
+        """
+        Fetches all event fee-override changes for an event from /events/fee_changes,
+        following the pagination cursor until it is empty.
+        """
+        changes: List[Dict[str, Any]] = []
+        cursor = ""
+        for _ in range(max_pages):
+            query = urllib.parse.urlencode({"event_ticker": event_ticker, "limit": 1000, "cursor": cursor})
+            data = self._get(f"/events/fee_changes?{query}")
+            changes.extend(data.get("event_fee_changes") or [])
+            cursor = data.get("cursor") or ""
+            if not cursor:
+                break
+        return changes
 
     def get_orderbook(self, market_ticker: str) -> Dict[str, Any]:
         """Fetches raw L2 order book depth for a specific contract ticker."""
@@ -256,6 +283,61 @@ def _fetch_with_retry(
     return None, last_error, max_retries + 1
 
 
+def fetch_fee_settings(
+    client: "KalshiPublicClient",
+    event_ticker: str,
+    series_ticker: Optional[str] = None,
+    series_cache: Optional[Dict[str, Tuple[Optional[Dict[str, Any]], Optional[str]]]] = None,
+    max_retries: int = 3,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    time_fn: Callable[[], float] = time.time,
+) -> Dict[str, Any]:
+    """
+    Determines the fee type and multiplier in force for an event, with retries:
+    the series fee settings (/series/<ticker>, cached per series in series_cache) and
+    any event override (/events/fee_changes). See fees.resolve_fee_settings.
+
+    Returns {"fee_type", "fee_multiplier", "fee_source", "fee_error"}. Failed calls
+    fall back (override -> series -> unavailable) and their errors go in fee_error.
+    """
+    errors: List[str] = []
+    if not series_ticker:
+        event, err, _ = _fetch_with_retry(
+            lambda: client.get_event(event_ticker), max_retries, backoff_base_sec, sleep_fn
+        )
+        series_ticker = (event or {}).get("series_ticker")
+        if not series_ticker:
+            errors.append(f"event: {err or 'no series_ticker'}")
+
+    series: Optional[Dict[str, Any]] = None
+    series_error: Optional[str] = None
+    if series_ticker:
+        if series_cache is not None and series_ticker in series_cache:
+            series, series_error = series_cache[series_ticker]
+        else:
+            series, err, _ = _fetch_with_retry(
+                lambda: client.get_series(series_ticker), max_retries, backoff_base_sec, sleep_fn
+            )
+            series_error = f"series: {err}" if err else None
+            if series_cache is not None:
+                series_cache[series_ticker] = (series, series_error)
+
+    changes, changes_err, _ = _fetch_with_retry(
+        lambda: client.get_event_fee_changes(event_ticker), max_retries, backoff_base_sec, sleep_fn
+    )
+    settings = resolve_fee_settings(
+        series,
+        changes,
+        now=time_fn(),
+        series_error=series_error,
+        fee_changes_error=f"fee_changes: {changes_err}" if changes_err else None,
+    )
+    if errors:
+        settings["fee_error"] = "; ".join(errors + ([settings["fee_error"]] if settings["fee_error"] else []))
+    return settings
+
+
 def capture_event_snapshot(
     client: "KalshiPublicClient",
     event_ticker: str,
@@ -264,9 +346,12 @@ def capture_event_snapshot(
     backoff_base_sec: float = 1.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     time_fn: Callable[[], float] = time.time,
+    fee_settings: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """
     Captures one snapshot of an event's order books, fetched in sequence (not atomically).
+    fee_settings (from fetch_fee_settings) is saved as fee_type, fee_multiplier,
+    fee_source and fee_error; without it these are null / "unavailable".
 
     Returns (snapshot, event_metadata). If the event metadata fetch fails, the last
     good metadata (cached_event) is reused and the error is saved in "event_error".
@@ -291,6 +376,10 @@ def capture_event_snapshot(
         "series_ticker": (event or {}).get("series_ticker"),
         "event_title": (event or {}).get("title"),
         "mutually_exclusive": (event or {}).get("mutually_exclusive"),
+        "fee_type": (fee_settings or {}).get("fee_type"),
+        "fee_multiplier": (fee_settings or {}).get("fee_multiplier"),
+        "fee_source": (fee_settings or {}).get("fee_source", "unavailable"),
+        "fee_error": (fee_settings or {}).get("fee_error"),
         "complete": True,
         "event_error": event_error,
         "fetch_spread_sec": None,
@@ -365,8 +454,15 @@ def record_event_snapshots(
     if folder:
         os.makedirs(folder, exist_ok=True)
 
+    # Fee settings are fetched once at the start; changes during the recording are not picked up.
+    fee_settings = fetch_fee_settings(
+        client, event_ticker, max_retries=max_retries, backoff_base_sec=backoff_base_sec,
+        sleep_fn=sleep_fn, time_fn=time_fn,
+    )
+
     summary: Dict[str, Any] = {
         "path": path,
+        "fee_settings": fee_settings,
         "snapshots_saved": 0,
         "incomplete": 0,
         "max_fetch_spread_sec": None,
@@ -394,7 +490,7 @@ def record_event_snapshots(
                 snapshot, event = capture_event_snapshot(
                     client, event_ticker, cached_event,
                     max_retries=max_retries, backoff_base_sec=backoff_base_sec,
-                    sleep_fn=sleep_fn, time_fn=time_fn,
+                    sleep_fn=sleep_fn, time_fn=time_fn, fee_settings=fee_settings,
                 )
                 if event:
                     cached_event = event
@@ -437,6 +533,11 @@ def print_recording_summary(summary: Dict[str, Any]) -> None:
     print("  RECORDING SUMMARY" + ("  (stopped by Ctrl-C)" if summary["interrupted"] else ""))
     print("=" * 76)
     print(f"  Output File:             {summary['path']}")
+    fee = summary.get("fee_settings") or {}
+    print(
+        f"  Fee Settings:            type={fee.get('fee_type')}, multiplier={fee.get('fee_multiplier')}, "
+        f"source={fee.get('fee_source')}" + (f" (error: {fee['fee_error']})" if fee.get("fee_error") else "")
+    )
     print(f"  Snapshots Saved:         {summary['snapshots_saved']}")
     print(f"  Incomplete Snapshots:    {summary['incomplete']}")
     print(f"  Late Starts:             {summary['late_starts']}")
@@ -478,18 +579,29 @@ class ReplayHarness:
         self.trade_log: List[ReplayTradeRecord] = []
         self.total_snapshots_processed: int = 0
         self.incomplete_snapshots_skipped: int = 0
+        self.unsupported_fee_type_skipped: int = 0
         self.opportunities_detected: int = 0
         self.sources: Set[Optional[str]] = set()
+        self.fee_notes: Set[str] = set()
+        self.fee_multipliers_used: Set[float] = set()
 
     def run(self) -> Dict[str, Any]:
         """
-        Replays each snapshot in the dataset file, in order.
+        Replays each snapshot in the dataset file, in order. Never calls the network.
+
+        Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
+        fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
+        missing type quadratic; snapshots with an unsupported type (e.g. flat) are
+        skipped and counted.
         """
         self.trade_log.clear()
         self.total_snapshots_processed = 0
         self.incomplete_snapshots_skipped = 0
+        self.unsupported_fee_type_skipped = 0
         self.opportunities_detected = 0
         self.sources = set()
+        self.fee_notes = set()
+        self.fee_multipliers_used = set()
 
         with open(self.replay_file_path, "r", encoding="utf-8") as f:
             for line_idx, line in enumerate(f):
@@ -505,6 +617,19 @@ class ReplayHarness:
                 if snapshot.get("complete", True) is False:
                     self.incomplete_snapshots_skipped += 1
                     continue
+
+                raw_fee_type = snapshot.get("fee_type")
+                if not is_supported_fee_type(raw_fee_type):
+                    self.unsupported_fee_type_skipped += 1
+                    continue
+                fee_type, fee_multiplier, notes = effective_fee_settings(
+                    raw_fee_type, snapshot.get("fee_multiplier")
+                )
+                self.fee_notes.update(notes)
+                self.fee_multipliers_used.add(fee_multiplier)
+                snapshot_config = dataclasses.replace(
+                    self.config, fee_type=fee_type, fee_multiplier=fee_multiplier
+                )
                 ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
@@ -526,7 +651,7 @@ class ReplayHarness:
                 sim = simulate_execution(
                     levels=canonical_asks,
                     num_outcomes=num_outcomes,
-                    config=self.config,
+                    config=snapshot_config,
                     capital_cap=self.capital_cap,
                 )
 
@@ -565,6 +690,9 @@ class ReplayHarness:
         return {
             "total_snapshots": self.total_snapshots_processed,
             "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
+            "unsupported_fee_type_skipped": self.unsupported_fee_type_skipped,
+            "fee_notes": sorted(self.fee_notes),
+            "fee_multipliers_used": sorted(self.fee_multipliers_used),
             "source_label": self.source_label,
             "opportunities_detected": self.opportunities_detected,
             "total_trades_executed": len(self.trade_log),
@@ -589,6 +717,11 @@ class ReplayHarness:
         print(f"  Dataset:                 {self.replay_file_path}")
         print(f"  Snapshots Processed:     {summary['total_snapshots']}")
         print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
+        print(f"  Unsupported Fee Type:    {summary['unsupported_fee_type_skipped']} skipped")
+        multipliers = ", ".join(f"{m:g}" for m in summary["fee_multipliers_used"]) or "n/a"
+        print(f"  Fee Multiplier(s) Used:  {multipliers}")
+        if summary["fee_notes"]:
+            print(f"  Fee Assumptions:         {'; '.join(summary['fee_notes'])}")
         print(f"  Opportunities Detected:  {summary['opportunities_detected']}")
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")

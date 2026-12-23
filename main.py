@@ -20,7 +20,9 @@ from feed import (
     parse_kalshi_orderbook,
     dataset_source_label,
     record_event_snapshots,
+    fetch_fee_settings,
 )
+from fees import effective_fee_settings, is_supported_fee_type
 
 
 def run_benchmark() -> None:
@@ -83,7 +85,7 @@ def run_benchmark() -> None:
     solver_res = solve_combinatorial_arbitrage(
         num_outcomes=num_outcomes,
         levels=canonical_asks,
-        fee_per_contract=0.005,
+        fee_multiplier=1.0,
         days_to_expiry=days_to_expiry,
         annual_hurdle_rate=hurdle_rate,
     )
@@ -94,7 +96,7 @@ def run_benchmark() -> None:
 
     print("    Arbitrage Detected:     YES")
     print(f"    Gross Guaranteed Payout: ${solver_res['guaranteed_payout']:,.2f}")
-    print(f"    Total Acquisition Cost:  ${solver_res['total_cost']:,.2f} (including fees)")
+    print(f"    Total Acquisition Cost:  ${solver_res['total_cost']:,.2f} (including ${solver_res['total_fees']:,.2f} Kalshi taker fees, M=1.0)")
     print(f"    Net Risk-Free Profit:    ${solver_res['net_profit']:,.2f}")
 
     print("\n    Extracted Arrow-Debreu State Prices (Implied Risk-Neutral Probabilities):")
@@ -107,7 +109,7 @@ def run_benchmark() -> None:
         latency_ms=25.0,
         half_life_ms=45.0,
         queue_haircut=0.75,
-        taker_fee=0.005,
+        fee_multiplier=1.0,
         days_to_expiry=days_to_expiry,
         annual_hurdle_rate=hurdle_rate,
     )
@@ -161,7 +163,7 @@ def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
         latency_ms=25.0,
         half_life_ms=45.0,
         queue_haircut=0.75,
-        taker_fee=0.005,
+        fee_multiplier=1.0,
         days_to_expiry=1.0,
         annual_hurdle_rate=0.15,
     )
@@ -178,6 +180,7 @@ def run_live_scanner(limit: int = 5) -> None:
     print("=" * 76)
 
     client = KalshiPublicClient()
+    series_cache = {}  # series fee settings are fetched once per series
     try:
         events = client.get_mutually_exclusive_events(limit=limit)
     except Exception as e:
@@ -192,6 +195,18 @@ def run_live_scanner(limit: int = 5) -> None:
         markets = e.get("markets", [])
         print(f"[{idx}] {ticker}: {title}")
         print(f"    Constituent Markets: {len(markets)}")
+
+        fee = fetch_fee_settings(client, ticker, e.get("series_ticker"), series_cache=series_cache)
+        if not is_supported_fee_type(fee["fee_type"]):
+            print(f"    [Fees]: unsupported fee type {fee['fee_type']!r}; skipping event.")
+            print("-" * 76)
+            continue
+        fee_type, fee_multiplier, fee_notes = effective_fee_settings(fee["fee_type"], fee["fee_multiplier"])
+        print(
+            f"    [Fees]: type={fee_type}, multiplier={fee_multiplier:g}, source={fee['fee_source']}"
+            + (f" ({'; '.join(fee_notes)})" if fee_notes else "")
+            + (f" [error: {fee['fee_error']}]" if fee.get("fee_error") else "")
+        )
 
         # Build canonical book
         book = OrderBook(num_outcomes=len(markets))
@@ -216,7 +231,8 @@ def run_live_scanner(limit: int = 5) -> None:
             res = solve_combinatorial_arbitrage(
                 num_outcomes=len(markets),
                 levels=canonical_asks,
-                fee_per_contract=0.005,
+                fee_multiplier=fee_multiplier,
+                fee_type=fee_type,
                 days_to_expiry=7.0,
             )
             if res["arbitrage_found"]:

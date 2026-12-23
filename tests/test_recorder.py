@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import main
 from backtest import BacktestConfig
@@ -69,14 +70,29 @@ class MockClient:
     Each book fetch takes fetch_sec of fake time.
     """
 
-    def __init__(self, clock, failures=None, fetch_sec=0.5):
+    def __init__(self, clock, failures=None, fetch_sec=0.5, series=None, fee_changes=None):
         self.clock = clock
         self.failures = {k: (v if v == "always" else list(v)) for k, v in (failures or {}).items()}
         self.fetch_sec = fetch_sec
         self.book_calls = {}
+        self.series = series if series is not None else {"ticker": "TEST", "fee_type": "quadratic", "fee_multiplier": 1}
+        # fee_changes: a list, or an Exception instance to raise on every call
+        self.fee_changes = fee_changes if fee_changes is not None else []
+        self.fee_change_calls = 0
+        self.series_calls = 0
 
     def get_event(self, event_ticker):
         return json.loads(json.dumps(EVENT))
+
+    def get_series(self, series_ticker):
+        self.series_calls += 1
+        return dict(self.series)
+
+    def get_event_fee_changes(self, event_ticker):
+        self.fee_change_calls += 1
+        if isinstance(self.fee_changes, Exception):
+            raise self.fee_changes
+        return list(self.fee_changes)
 
     def get_orderbook(self, ticker):
         self.book_calls[ticker] = self.book_calls.get(ticker, 0) + 1
@@ -226,6 +242,30 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(summary["snapshots_saved"], 2)
         self.assertEqual(len(read_jsonl(path)), 2)
 
+    def test_fee_settings_fetched_once_and_saved(self):
+        """Series fee settings and the event override are fetched once and saved per snapshot."""
+        path = os.path.join(self.tmpdir, "rec.jsonl")
+        client = MockClient(self.clock, fee_changes=[
+            {"fee_type_override": None, "fee_multiplier_override": 0.5, "scheduled_ts": "1970-01-01T00:00:00Z"},  # before the fake clock
+        ])
+        summary = self.record(client, path, count=3)
+        self.assertEqual((client.series_calls, client.fee_change_calls), (1, 1))
+        for snap in read_jsonl(path):
+            self.assertEqual(snap["fee_type"], "quadratic")
+            self.assertEqual(snap["fee_multiplier"], 0.5)
+            self.assertEqual(snap["fee_source"], "event_override")
+            self.assertIsNone(snap["fee_error"])
+        self.assertEqual(summary["fee_settings"]["fee_source"], "event_override")
+
+    def test_failed_fee_changes_call_falls_back_to_series(self):
+        path = os.path.join(self.tmpdir, "rec.jsonl")
+        client = MockClient(self.clock, fee_changes=RuntimeError("Kalshi API HTTP 500"))
+        self.record(client, path, count=1)
+        self.assertEqual(client.fee_change_calls, 4)  # 1 + 3 retries
+        snap = read_jsonl(path)[0]
+        self.assertEqual((snap["fee_type"], snap["fee_multiplier"], snap["fee_source"]), ("quadratic", 1, "series"))
+        self.assertIn("HTTP 500", snap["fee_error"])
+
     def test_default_path(self):
         # 2024-10-30 15:00:00 UTC
         self.assertEqual(
@@ -244,6 +284,68 @@ class TestRecorder(unittest.TestCase):
         summary = harness.run()
         self.assertEqual(summary["total_snapshots"], 2)
         self.assertEqual(summary["incomplete_snapshots_skipped"], 1)
+        self.assertEqual(summary["total_trades_executed"], 1)
+
+    def _replay(self, path):
+        # latency 0 and no haircut -> full 100-contract depth; 2 days to expiry
+        cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
+        harness = ReplayHarness(replay_file_path=path, config=cfg)
+        return harness, harness.run()
+
+    def _write_snaps(self, name, fee_fields_list):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8") as f:
+            for i, fee_fields in enumerate(fee_fields_list):
+                snap = {"timestamp": 1000.0 + i, "source": "kalshi_live",
+                        "markets": [{"ticker": "A", "orderbook": BOOK}, {"ticker": "B", "orderbook": BOOK}]}
+                snap.update(fee_fields)
+                f.write(json.dumps(snap) + "\n")
+        return path
+
+    def test_replay_uses_saved_multiplier(self):
+        """
+        Two outcomes, 100 YES @ 0.40 each (NO bids at 0.60).
+        M = 1: per outcome 40 + 100 * 0.07 * 0.4 * 0.6 = 41.68; cost 83.36; PnL 16.64.
+        M = 0: per outcome 40.00; cost 80.00; PnL 20.00.
+        """
+        _, s1 = self._replay(self._write_snaps("m1.jsonl", [{"fee_type": "quadratic", "fee_multiplier": 1}]))
+        _, s0 = self._replay(self._write_snaps("m0.jsonl", [{"fee_type": "quadratic", "fee_multiplier": 0}]))
+        self.assertAlmostEqual(s1["cumulative_pnl"], 16.64, places=4)
+        self.assertAlmostEqual(s0["cumulative_pnl"], 20.00, places=4)
+        self.assertEqual(s1["fee_notes"], [])
+
+    def test_replay_missing_multiplier_assumes_one(self):
+        path = self._write_snaps("missing.jsonl", [{}, {"fee_type": None, "fee_multiplier": None}])
+        harness, summary = self._replay(path)
+        self.assertAlmostEqual(summary["cumulative_pnl"], 2 * 16.64, places=4)
+        self.assertEqual(summary["fee_notes"], ["fee multiplier: assumed 1.0", "fee type: assumed quadratic"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            harness.print_report()
+        self.assertIn("fee multiplier: assumed 1.0; fee type: assumed quadratic", out.getvalue())
+
+    def test_replay_skips_unsupported_fee_type(self):
+        path = self._write_snaps("flat.jsonl", [
+            {"fee_type": "flat", "fee_multiplier": 1},
+            {"fee_type": "mystery", "fee_multiplier": 1},
+            {"fee_type": "quadratic_with_combo_maker_fees", "fee_multiplier": 1},
+        ])
+        _, summary = self._replay(path)
+        self.assertEqual(summary["total_snapshots"], 3)
+        self.assertEqual(summary["unsupported_fee_type_skipped"], 2)
+        self.assertEqual(summary["total_trades_executed"], 1)
+
+    def test_replay_never_calls_network(self):
+        path = self._write_snaps("offline.jsonl", [{}])
+
+        def no_network(*args, **kwargs):
+            raise AssertionError("replay must not call the network")
+
+        with mock.patch("urllib.request.urlopen", no_network):
+            _, summary = self._replay(path)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main.run_replay(path)
         self.assertEqual(summary["total_trades_executed"], 1)
 
 

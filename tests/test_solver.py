@@ -16,14 +16,18 @@ class TestSolver(unittest.TestCase):
         res = solve_combinatorial_arbitrage(
             num_outcomes=2,
             levels=levels,
-            fee_per_contract=0.005,
+            fee_multiplier=1.0,
             days_to_expiry=1.0,
         )
         self.assertTrue(res["arbitrage_found"])
         self.assertAlmostEqual(res["guaranteed_payout"], 100.0, places=2)
-        # Cost: 100 * (0.40 + 0.005) * 2 = 81.0
-        self.assertAlmostEqual(res["total_cost"], 81.0, places=2)
-        self.assertAlmostEqual(res["net_profit"], 19.0, places=2)
+        # Fee per contract at P=0.40: 0.07 * 0.40 * 0.60 = 0.0168
+        # Fill fee: 100 * 0.0168 = 1.680000 (already a multiple of $0.000001)
+        # Order outlay per outcome: 100 * 0.40 + 1.68 = 41.68 (already a whole cent)
+        # Total cost: 2 * 41.68 = 83.36;  profit: 100 - 83.36 = 16.64
+        self.assertAlmostEqual(res["total_cost"], 83.36, places=6)
+        self.assertAlmostEqual(res["total_fees"], 3.36, places=6)
+        self.assertAlmostEqual(res["net_profit"], 16.64, places=6)
         self.assertEqual(res["allocations"], [100.0, 100.0])
 
     def test_no_arbitrage_when_sum_exceeds_one(self):
@@ -55,16 +59,22 @@ class TestSolver(unittest.TestCase):
             BookLevel(outcome_idx=1, price=0.38, quantity=50.0),  # level 2
             BookLevel(outcome_idx=1, price=0.46, quantity=100.0), # level 3
         ]
-        # Fee is 0.005 -> eff price for 0.38 is 0.385.
-        # Cost to buy all 50 cheap contracts is 50 * (0.385 + 0.385) = $38.50.
+        # Fee at 0.38: 0.07 * 0.38 * 0.62 = 0.016492 -> effective price 0.396492.
+        # LP cost of all 50 cheap contracts in both outcomes: 50 * 0.396492 * 2 = $39.6492.
         res = solve_combinatorial_arbitrage(
             num_outcomes=2,
             levels=levels,
-            fee_per_contract=0.005,
-            max_capital=38.50,
+            fee_multiplier=1.0,
+            max_capital=39.6492,
         )
         self.assertTrue(res["arbitrage_found"])
-        self.assertAlmostEqual(res["total_cost"], 38.50, places=2)
+        # After rounding, per outcome: fill fee 50 * 0.016492 = 0.824600;
+        # outlay 50 * 0.38 + 0.8246 = 19.8246 -> rounded up to 19.83.
+        # Total 2 * 19.83 = 39.66, which exceeds the $39.6492 cap by $0.0108:
+        # allowed, since it is under one balance_precision ($0.01) per outcome ($0.02).
+        self.assertAlmostEqual(res["total_cost"], 39.66, places=6)
+        self.assertLessEqual(res["total_cost"], 39.6492 + 2 * 0.01)
+        self.assertAlmostEqual(res["net_profit"], 50.0 - 39.66, places=6)
         # Should allocate 50 to level 0 & 2, and 0 to level 1 & 3
         self.assertAlmostEqual(res["allocations"][0], 50.0, places=2)
         self.assertAlmostEqual(res["allocations"][1], 0.0, places=2)
@@ -81,7 +91,7 @@ class TestSolver(unittest.TestCase):
         res = solve_combinatorial_arbitrage(
             num_outcomes=3,
             levels=levels,
-            fee_per_contract=0.005,
+            fee_multiplier=1.0,
         )
         self.assertTrue(res["arbitrage_found"])
         state_prices = res.get("state_prices", [])
