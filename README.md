@@ -2,11 +2,11 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-144%2F144%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-175%2F175%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay. It also evaluates the **NO basket**: buying NO on two or more outcomes of a mutually exclusive event, which needs only "at most one YES", not exhaustiveness.
 
-Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and Arrow-Debreu state price recovery, and an **execution realism simulator** modeling latency decay ($0.5^{\Delta t / t_{1/2}}$), queue priority haircuts, and diminishing marginal AROC across book depth.
+Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and Arrow-Debreu state price recovery, and a **leg-risk model** that drops the assumption that every leg fills: each planned basket becomes a P&L distribution (expected P&L, chance of loss, percentiles, worst case) under assumed latency, half-life, queue haircut, leg correlation and unwind slippage. Capacity curves show diminishing marginal AROC across book depth, planned as if every leg fills.
 
 ---
 
@@ -46,10 +46,18 @@ Features a **canonical L2 Limit Order Book normalizer**, a **convex linear progr
                       └──────────────────────┬───────────────────────┘
                                              ▼
                       ┌──────────────────────────────────────────────┐
-                      │           backtest.py (Simulator)            │
-                      │  - Latency half-life decay: 0.5^(dt / t_half)│
-                      │  - Queue position fill haircut               │
+                      │      backtest.py (Sizing & Capacity)         │
+                      │  - Size on displayed depth * queue haircut   │
                       │  - Concave Capacity Curve & Marginal AROC    │
+                      │    (planned: assumes all legs fill)          │
+                      └──────────────────────┬───────────────────────┘
+                                             ▼
+                      ┌──────────────────────────────────────────────┐
+                      │          legrisk.py (Leg Risk)               │
+                      │  - Leg fill p = 0.5^(latency / half-life)    │
+                      │  - Correlated / independent leg fills        │
+                      │  - Hold vs unwind partial fills              │
+                      │  - P&L distribution, break-even p            │
                       └──────────────────────────────────────────────┘
 ```
 
@@ -143,11 +151,28 @@ The dual variables (shadow prices) of the $M$ payout constraints, $\lambda_0, \d
 $$\lambda_m = \frac{\partial (\text{Profit})}{\partial (\text{Payout in state } m)}$$
 In the absence of fee distortions, $|\lambda_m|$ recovers the **implied risk-neutral probability distribution** over the mutually exclusive outcome space ($\sum_{m=0}^{M-1} |\lambda_m| \approx 1.00$).
 
-### 4. Execution Realism: Latency Decay & Queue Haircuts
-Real arbitrage flow faces competing algorithmic latency. We model book fill probability using an exponential half-life decay function:
-$$P(\text{survival}) = 0.5^{\frac{\Delta t_{\text{latency}}}{t_{1/2}}}$$
-Combined with an adverse queue competition haircut $\kappa_{\text{queue}} \in (0, 1]$, effective executable depth is scaled:
-$$q_k^{\text{effective}} = q_k \cdot P(\text{survival}) \cdot \kappa_{\text{queue}}$$
+### 4. Leg Risk: Not Every Leg Fills
+
+A basket is one order (leg) per outcome, all sent together. The planned profit is only earned if **every** leg fills; a partial fill leaves an unhedged position. `legrisk.py` turns each planned basket into a P&L distribution. **Every parameter below is an assumption, not a measurement**; each has a CLI option (defaults in brackets).
+
+- **Sizing.** The basket is solved on displayed depth $\times$ queue haircut $\kappa$ (`--queue-haircut`, 0.75). Latency does not shrink size.
+- **Leg fill probability.** Each leg fills with $p = 0.5^{\,\text{latency} / t_{1/2}}$ (`--latency-ms` 25, `--half-life-ms` 45, so $p = 0.680395$). Each leg fills completely or not at all.
+- **Correlation.** With probability $\rho$ (`--leg-correlation`, 0) one draw decides all legs together; otherwise each leg draws independently. Each leg's own chance stays $p$.
+- **P&L of a fill pattern.** All legs fill: the planned profit. None: 0. Otherwise the better of **holding** the filled legs (their worst-case payout minus their outlays) and **unwinding** them into the same snapshot's bids (YES legs into YES bids, NO legs into NO bids): usable depth per bid level is displayed $\times\ \kappa$, the sale price is bid $-$ slippage (`--unwind-slippage`, $0.01) floored at 0, the taker fee at the sale price is rounded up to $0.000001 per level, and proceeds per leg are rounded down to $0.01. Contracts beyond that depth are **unsold, marked** at best bid $-$ slippage less fee (0 with no bid); the model also reports the worst case if they end up worth 0.
+- **Distribution.** Up to 12 legs every fill pattern is enumerated exactly; above that, Monte Carlo with a fixed seed (10,000 paths). Reported: expected P&L, chance of loss, chance all legs fill, 5th/50th/95th percentiles, worst case, and **break-even $p$**: the lowest $p$ above which expected P&L at $\rho = 0$ stays $\ge 0$ (or "none").
+
+**What it shows.** At the default assumptions the edges in this repo's examples do not survive leg risk:
+
+| Basket | Planned (all legs fill) | Expected, $\rho$ = 0 | $\rho$ = 0.5 | $\rho$ = 1 | P(loss), $\rho$ = 0 | Break-even $p$ |
+|---|---|---|---|---|---|---|
+| Synthetic 15:05 ($180.06) | $7.44 | -$6.65 | -$0.79 | $5.06 | 0.652 | 0.876 |
+| Synthetic 15:15 ($132.70) | $2.30 | -$6.87 | -$2.65 | $1.56 | 0.652 | 0.949 |
+| FOMC benchmark, no cap ($179.50) | $8.00 | -$10.17 | -$2.37 | $5.44 | 0.652 | 0.902 |
+| Synthetic replay session | $9.74 | -$13.52 | -$3.45 | $6.63 | 0.816 (simulated) | – |
+
+With independent legs ($\rho = 0$) a three-leg basket fills completely only $p^3 = 31.5\%$ of the time, and every partial fill of these YES baskets loses money (unwinding costs the spread, slippage and fees twice), so expected P&L is negative unless $p$ is near 0.9. At $\rho = 1$ (all legs fill or none) expected P&L is simply $p \times$ planned. A NO basket can do better on partial fills, because holding two filled NO legs can still pay out.
+
+**Limits.** Exit prices come from the same snapshot's bids (no book move between entry and exit); legs fill fully or not at all (no partial fills); a missed leg is never chased at a worse price; trades are independent of each other; and all of latency, half-life, queue haircut, correlation and slippage are assumed. Replay state does not depend on random fills: used depth grows by planned contracts / $\kappa$, and the full planned cost stays locked whether or not legs fill.
 
 ---
 
@@ -159,7 +184,8 @@ kalshi/
 ├── fees.py             # Kalshi taker fee M*0.07*P*(1-P), order rounding, fee-setting resolution
 ├── coverage.py         # Exhaustiveness check: verified / assumed / gap / overlap / unverified
 ├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
-├── backtest.py         # Latency decay, queue haircut simulator & capacity curves
+├── backtest.py         # Sizing on queue-haircut depth & capacity curves (all legs fill)
+├── legrisk.py          # Leg risk: fill patterns, hold vs unwind, P&L distribution
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
 ├── main.py             # Unified CLI runner (replay, live, benchmark, and record modes)
 ├── run.sh              # One-command all-in-one demo runner (tests + replay + benchmark + live)
@@ -174,7 +200,8 @@ kalshi/
 ├── tests/
 │   ├── test_book.py    # Order book mapping and aggregation tests
 │   ├── test_solver.py  # LP constraints, budget capping, state price tests
-│   ├── test_backtest.py# Latency decay and capacity curve monotonicity tests
+│   ├── test_backtest.py# Sizing and capacity curve monotonicity tests
+│   ├── test_legrisk.py # Leg-risk model: targets, unwinding, Monte Carlo vs exact
 │   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests
 │   ├── test_fees.py    # Fee formula, rounding, fee types and event overrides
 │   ├── test_coverage.py# Coverage statuses, allowlist, replay and live gating
@@ -211,7 +238,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (144 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (175 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -253,25 +280,35 @@ python3 main.py --mode replay
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Expiry Assumptions:      days to expiry: assumed 1
+  Leg Fill Probability (assumed): 68.04% per leg (latency 25 ms, half-life 45 ms)
+  Other Assumptions:       queue haircut 0.75, leg correlation 0, unwind slippage $0.01, session capital $500.00
   Opportunity Snapshots:   8 (YES 8, NO 0; full displayed book, ignoring used depth and cap)
   Opportunity Episodes:    YES 2, NO 0
-  Trades Executed:         2
-  Execution Fill Rate:     68.04% (Avg Latency Survival)
-  Total Capital Deployed:  $212.80
-  YES verified: 2 trades, $212.80 deployed, net PnL $6.63
-  YES assumed:  0 trades, $0.00 deployed, net PnL $0.00
-  NO basket:    0 trades, $0.00 deployed, net PnL $0.00
+  Trades Planned:          2 (2 with negative expected P&L, flagged)
+  Capital Locked:          $312.76 (full planned cost, whether or not legs fill)
+  YES verified: 2 trades, $312.76 locked, planned profit (all legs fill) $9.74, expected P&L -$13.52 (rho 0)
+  YES assumed:  0 trades, $0.00 locked, planned profit (all legs fill) $0.00, expected P&L $0.00 (rho 0)
+  NO basket:    0 trades, $0.00 locked, planned profit (all legs fill) $0.00, expected P&L $0.00 (rho 0)
     (NO basket: relies on at most one YES)
   Best Top-of-Book Edge (per $1 set, after unrounded fees):
     YES verified: +$0.0480 at 2024-10-30 15:05:00; positive in 8 of 25 snapshots
     YES assumed:  n/a (no snapshot qualified)
     NO basket:    -$0.1416 at 2024-10-30 15:00:00; positive in 0 of 25 snapshots
-  Session Return:          3.11% (total profit / total capital deployed; not annualised)
+  Session Return:          planned 3.11% (all legs fill), expected -4.32% (rho 0); not annualised
+  Session Leg Risk (trades independent; percentiles simulated, fixed seed):
+     rho |   Planned |  Expected | P(loss) |   5th pct |    Median |  95th pct |     Worst
+       0 |     $9.74 |   -$13.52 |   0.816 |   -$32.00 |   -$13.93 |     $9.74 |   -$33.14
+     0.5 |     $9.74 |    -$3.45 |   0.497 |   -$26.00 |     $0.00 |     $9.74 |   -$33.14
+       1 |     $9.74 |     $6.63 |   0.000 |     $0.00 |     $7.44 |     $9.74 |     $0.00
+    Worst case if unsold, marked contracts end up worth 0: -$144.35
 ----------------------------------------------------------------------------
-  Timestamp            |   Deployed |     Payout |    Net PnL |   Return | Basket
-  ------------------------------------------------------------------------------------
-  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |    4.13% | YES verified
-  2024-10-30 15:15:00  | $    90.29 | $    91.85 | $     1.56 |    1.73% | YES verified
+  Trades (planned = all legs fill; expected and risk at rho 0):
+  Timestamp           |   Locked |  Planned | Plan Ret | Expected | P(loss) |    Worst | If unsold=0 | Break-even p | Basket
+  -------------------------------------------------------------------------------------------------------------------------------
+  2024-10-30 15:05:00 | $ 180.06 |    $7.44 |    4.13% |   -$6.65 |   0.652 |  -$18.61 |     -$91.72 |        0.876 | YES verified  NEGATIVE EXPECTED P&L
+  2024-10-30 15:15:00 | $ 132.70 |    $2.30 |    1.73% |   -$6.87 |   0.652 |  -$14.53 |     -$52.63 |        0.949 | YES verified  NEGATIVE EXPECTED P&L
+  'Plan Ret' = planned profit / locked capital, all legs fill, not annualised.
+  'Worst' marks unsold contracts at best bid - slippage; 'If unsold=0' values them at 0.
 ============================================================================
 ```
 
@@ -298,31 +335,44 @@ Replay evaluates both baskets on every usable snapshot: the YES basket where cov
 
 **Time to close.** Each snapshot's `days_to_expiry`, used by the hurdle, is (latest `expected_expiration_time`, else `close_time`, among its markets − snapshot timestamp) / 86400. `expected_expiration_time` is preferred because capital is locked until settlement, not just until trading closes; recordings made before it was saved fall back to `close_time`. If no market has either (as in the synthetic fixture), the config value is used and the report says `days to expiry: assumed X`. Snapshots at or after close are skipped and counted.
 
-**Session accounting.** Replay never buys the same liquidity twice. It tracks used depth per (market ticker, basket, price): before each solve, `used = min(used, displayed)`, a level that is no longer displayed resets to 0, and only `displayed - used` is offered. So an unchanged book offers nothing new, and only quantity added since the last trade is available. After a trade, the contracts taken divided by the effective fill factor are marked used: the haircut treats the rest of that depth as lost to competitors. A snapshot skipped for a basket leaves its state alone. The capital cap (`$500` in `--mode replay`) is one limit for the whole session, shared by both baskets, YES first, then NO. Capital stays locked until the replay ends, so each solve gets `max(0, cap - deployed so far)`; order rounding can exceed it by at most $0.01 per outcome.
+**Session accounting.** Replay never buys the same liquidity twice. It tracks used depth per (market ticker, basket, price): before each solve, `used = min(used, displayed)`, a level that is no longer displayed resets to 0, and only `displayed - used` is offered. So an unchanged book offers nothing new, and only quantity added since the last trade is available. After a trade, the planned contracts divided by the queue haircut are marked used: the haircut treats the rest of that depth as lost to competitors. This state follows the plan, not random fills. A snapshot skipped for a basket leaves its state alone. The capital cap (`--capital`, default `$500`) is one limit for the whole session, shared by both baskets, YES first, then NO. The full planned cost is locked until the replay ends, whether or not the legs fill, so each solve gets `max(0, cap - deployed so far)`; order rounding can exceed it by at most $0.01 per outcome.
 
-**Reporting.** The report separates three counts. *Opportunity snapshots* are snapshots where a basket solves profitably on the full displayed book, with the haircut, ignoring used depth and the session cap. *Episodes* are runs of consecutive snapshots with an opportunity, counted per basket; a snapshot skipped for that basket (incomplete, unsupported fee type, refused coverage) doesn't end one. *Trades* are what the session actually bought. On the synthetic fixture: 8 opportunity snapshots, 2 episodes, 2 trades. Each trade shows its net return (profit / capital deployed), and the summary shows the session return (total profit / total capital deployed). Replay results are not annualised; the AROC hurdle and the benchmark's AROC table are unchanged.
+**Reporting.** The report separates three counts. *Opportunity snapshots* are snapshots where a basket solves profitably on the full displayed book, with the haircut, ignoring used depth and the session cap. *Episodes* are runs of consecutive snapshots with an opportunity, counted per basket; a snapshot skipped for that basket (incomplete, unsupported fee type, refused coverage) doesn't end one. *Trades* are what the session planned to buy. On the synthetic fixture: 8 opportunity snapshots, 2 episodes, 2 trades. Each trade shows its **planned profit (all legs fill)** and planned return (planned profit / locked capital) next to its **expected P&L**, chance of loss, worst case (marked, and with unsold contracts worth 0) and break-even leg fill probability, at the chosen leg correlation. Trades with negative expected P&L are flagged, not skipped. The summary adds the session distribution at $\rho$ = 0, 0.5 and 1, treating trades as independent; its percentiles and chance of loss are simulated with a fixed seed. The leg fill probability is shown as **Leg Fill Probability (assumed)**. Planned profit is never called realized. Replay results are not annualised; the AROC hurdle and the benchmark's AROC table are unchanged.
 
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
 Fees: the recorder fetches the series fee settings once, at the start, and re-reads the event's fee overrides (`fee_type_override`, `fee_multiplier_override`) from every snapshot's event fetch, so an event override that changes during a recording is picked up from the next snapshot. A change to the series' own fee settings during a recording is not. It saves the values used in every snapshot as `fee_type`, `fee_multiplier` and `fee_source` (`"event_override"`, `"series"` or `"unavailable"`, with any error in `fee_error`). Replay uses the saved values and never calls the network; if they are missing (as in the synthetic fixture and older recordings) it prints `fee multiplier: assumed 1.0; fee type: assumed quadratic`, and it skips and counts snapshots with an unsupported fee type. The live scanner fetches the series settings once per series and each event's overrides from `GET /events/<ticker>`.
 
-#### D. Run Benchmark Simulation (Capacity Curve Analysis)
-Simulates an FOMC rate decision market and prints the diminishing marginal returns curve:
+#### D. Run Benchmark Simulation (Leg Risk & Capacity Curve)
+Simulates an FOMC rate decision market (with resting YES bids of 0.16, 0.46 and 0.22, 300 contracts each, to unwind into), prints the leg-risk distribution of the basket planned on haircut depth, and the diminishing marginal returns curve, which assumes all legs fill:
 ```bash
 python3 main.py --mode benchmark
 # or: make benchmark
 ```
 
-**Capacity Curve Sample:**
+**Sample Output (sections 4 and 5):**
 ```text
+[4] Leg Risk: Planned on Queue-Haircut Depth, Legs May Not All Fill (no capital cap):
+    Assumed: latency 25 ms, half-life 45 ms (leg fill probability p = 0.680395), queue haircut 0.75, leg correlation 0, unwind slippage $0.01
+    Planned Cost:              $179.50 (3 legs: 187.5, 187.5, 187.5 contracts)
+    Planned Profit (all legs fill): $8.00
+    Break-even Leg Fill p (rho 0): 0.902
+     rho |  Expected | P(loss) | P(all fill) |   5th pct |    Median |  95th pct |     Worst
+       0 |   -$10.17 |   0.652 |       0.315 |   -$24.53 |   -$12.37 |     $8.00 |   -$24.53
+     0.5 |    -$2.37 |   0.326 |       0.498 |   -$24.53 |     $0.00 |     $8.00 |   -$24.53
+       1 |     $5.44 |   0.000 |       0.680 |     $0.00 |     $8.00 |     $8.00 |     $0.00
+    Worst case if unsold, marked contracts end up worth 0: -$24.53
+
+[5] Capital Capacity Curve & Market Impact Analysis (assumes all legs fill):
     Budget Cap |   Deployed |    Net PnL |      AROC |  Marginal AROC
     --------------------------------------------------------------
     $    25.00 | $    25.01 | $     1.57 |    11.45x |         11.45x
     $    50.00 | $    50.01 | $     3.15 |    11.49x |         11.53x
-    $    75.00 | $    75.02 | $     4.58 |    11.15x |         10.46x
-    $   100.00 | $   100.02 | $     5.03 |     9.19x |          3.30x
-    $   150.00 | $   122.13 | $     5.44 |     8.14x |          3.38x
-    $   250.00 | $   122.13 | $     5.44 |     8.14x |          0.00x
+    $    75.00 | $    75.01 | $     4.73 |    11.51x |         11.53x
+    $   100.00 | $   100.02 | $     6.30 |    11.49x |         11.45x
+    $   150.00 | $   150.01 | $     7.47 |     9.09x |          4.29x
+    $   250.00 | $   179.50 | $     8.00 |     8.13x |          3.26x
+    (Net PnL here is planned: it assumes every leg fills. See [4] for the distribution.)
 ```
 Deployed can exceed the budget cap by up to $0.01 per outcome because each order's outlay is rounded up to the cent after solving; the same rounding adds small wiggles to the marginal AROC column.
 
@@ -337,18 +387,19 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 144 unit tests verify:
+All 175 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
 * Kalshi taker fee at 0.01 / 0.50 / 0.99, YES/NO symmetry, multipliers, order-level rounding and the post-rounding profit and hurdle recheck.
 * Fee types (flat refused, missing assumed quadratic) and event fee overrides read from the event object (set, partly null, absent, unavailable, changed mid-recording).
-* Latency decay mathematical properties.
+* Sizing on queue-haircut depth (latency sets the leg fill probability, not size).
+* Leg risk: the synthetic, FOMC and NO-basket targets; unwinding best bid first with slippage, fees and rounding down; unsold contracts marked or worth 0; hold chosen over unwind when better; rho = 1 as all-or-nothing; latency 0 giving expected = planned; Monte Carlo agreeing with exact enumeration; same seed, same output; break-even p.
 * Kalshi JSON order book parsing and replay harness execution.
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
 * Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
-* Replay accounting: an unchanged book, quantity added, quantity reduced and a level that disappears and returns; haircut depth used up; YES and NO depth tracked apart; a skipped snapshot leaving state alone; YES and NO sharing one session cap; repeated `run()` calls giving identical results; opportunity snapshots, episodes (per basket, not ended by an incomplete snapshot) and trades counted separately; net and session returns.
+* Replay accounting: an unchanged book, quantity added, quantity reduced and a level that disappears and returns; haircut depth used up; YES and NO depth tracked apart; a skipped snapshot leaving state alone; YES and NO sharing one session cap; repeated `run()` calls giving identical results; opportunity snapshots, episodes (per basket, not ended by an incomplete snapshot) and trades counted separately; planned and expected session returns.
 * Time to close: `close_time` present, missing (config value assumed) and passed (skipped); `expected_expiration_time` preferred; a long horizon failing the hurdle; the same in the live scanner.
 * NO basket: the four hand-worked targets (full depth; a thin outcome limiting the sets; an outcome with no bids; no trade), order rounding rejecting a thin edge, a brute-force check of the payout against every result including none resolving YES, gating (`mutually_exclusive` false or missing, overlap refused, unverified and gap allowed for NO but refused for YES), YES and NO on one snapshot reported separately, top-of-book edges, the depth haircut, and `--limit`.
 * Coverage: full tilings, `assumed` for a history-basis step (gaps and overlaps still reported as such), a missing or unknown basis, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status and reports verified and assumed snapshots, trades and P&L separately; the live scanner labels assumed results CONDITIONAL; the live scanner refuses unverified events for the YES basket (a 7-candidate event shows no YES profit) and skips events with a failed book fetch.

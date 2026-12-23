@@ -287,7 +287,7 @@ class TestReplayNoBasket(unittest.TestCase):
         self.assertEqual(nb["snapshots"], 3)
         self.assertEqual(nb["refused"], {"overlap": 1, "not_mutually_exclusive": 2})
         self.assertEqual(nb["trades"], 3)
-        self.assertAlmostEqual(nb["net_pnl"], 3 * 11.58, places=4)
+        self.assertAlmostEqual(nb["planned_profit"], 3 * 11.58, places=4)
         self.assertAlmostEqual(nb["capital_deployed"], 3 * 88.42, places=4)
         self.assertEqual([t["basket"] for t in summary["trade_records"]], ["no"] * 3)
         self.assertEqual([t["coverage_status"] for t in summary["trade_records"]],
@@ -301,7 +301,7 @@ class TestReplayNoBasket(unittest.TestCase):
         self.assertAlmostEqual(e["best"], 0.115875, places=6)
         self.assertEqual((e["positive_snapshots"], e["snapshots_with_edge"]), (3, 3))
         self.assertIsNone(summary["top_of_book_edges"]["yes_verified"]["best"])  # no YES asks
-        self.assertIn("NO basket:    3 trades, $265.26 deployed, net PnL $34.74", text)
+        self.assertIn("NO basket:    3 trades, $265.26 locked, planned profit (all legs fill) $34.74", text)
         self.assertIn("(NO basket: relies on at most one YES)", text)
         self.assertIn("NO basket:    +$0.1159 at 1970-01-01 00:16:40; positive in 3 of 3 snapshots", text)
         self.assertIn("refused: overlap 1, not mutually exclusive 2", text)
@@ -317,11 +317,11 @@ class TestReplayNoBasket(unittest.TestCase):
         book_b = {"orderbook_fp": {"no_dollars": [["0.6000", "100.00"]], "yes_dollars": [["0.5500", "100.00"]]}}
         tiled = [mkt("A", "less", cap=50, book=book_a), mkt("B", "greater_or_equal", floor=50, book=book_b)]
         summary, text = self.replay([{"mutually_exclusive": True, "markets": tiled}])
-        self.assertAlmostEqual(summary["by_set"]["yes_verified"]["net_pnl"], 16.64, places=4)
-        self.assertAlmostEqual(summary["by_set"]["no"]["net_pnl"], 11.58, places=4)
+        self.assertAlmostEqual(summary["by_set"]["yes_verified"]["planned_profit"], 16.64, places=4)
+        self.assertAlmostEqual(summary["by_set"]["no"]["planned_profit"], 11.58, places=4)
         self.assertEqual(summary["by_set"]["yes_assumed"]["trades"], 0)
         self.assertEqual(summary["total_trades_executed"], 2)
-        self.assertIn("YES verified: 1 trades, $83.36 deployed, net PnL $16.64", text)
+        self.assertIn("YES verified: 1 trades, $83.36 locked, planned profit (all legs fill) $16.64", text)
         self.assertIn("| YES verified", text)
         self.assertIn("| NO", text)
 

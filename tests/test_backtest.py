@@ -7,10 +7,13 @@ from backtest import BacktestConfig, simulate_execution, generate_capacity_curve
 
 
 class TestBacktest(unittest.TestCase):
-    def test_latency_decay_and_haircut(self):
-        """Verify survival probability and queue haircut math."""
-        # 45ms latency with 45ms half-life -> survival prob = 0.50
-        # 0.80 queue haircut -> effective fill factor = 0.50 * 0.80 = 0.40
+    def test_latency_sets_fill_probability_not_size(self):
+        """
+        45ms latency with 45ms half-life -> leg fill probability p = 0.50, reported only.
+        Sizing uses the 0.80 queue haircut alone: 100 * 0.80 = 80 contracts per outcome.
+        Per outcome: fill fee 80 * 0.07 * 0.40 * 0.60 = 1.344; outlay 32 + 1.344 = 33.344
+        -> rounded up to 33.35. Cost 2 * 33.35 = 66.70; planned PnL 80 - 66.70 = 13.30.
+        """
         config = BacktestConfig(
             latency_ms=45.0,
             half_life_ms=45.0,
@@ -24,14 +27,14 @@ class TestBacktest(unittest.TestCase):
         ]
         res = simulate_execution(levels, 2, config)
         self.assertTrue(res["executed"])
-        self.assertAlmostEqual(res["survival_prob"], 0.50, places=4)
-        self.assertAlmostEqual(res["effective_fill_factor"], 0.40, places=4)
-        # Quantity haircut: 100 * 0.40 = 40 contracts
-        self.assertAlmostEqual(res["guaranteed_payout"], 40.0, places=2)
-        # Per outcome: fill fee 40 * 0.07 * 0.40 * 0.60 = 0.672; outlay 16 + 0.672 = 16.672
-        # -> rounded up to 16.68.  Cost 2 * 16.68 = 33.36; PnL 40 - 33.36 = 6.64.
-        self.assertAlmostEqual(res["capital_deployed"], 33.36, places=4)
-        self.assertAlmostEqual(res["net_pnl"], 6.64, places=4)
+        self.assertAlmostEqual(res["leg_fill_probability"], 0.50, places=6)
+        self.assertAlmostEqual(res["sizing_factor"], 0.80, places=6)
+        self.assertAlmostEqual(res["guaranteed_payout"], 80.0, places=4)
+        self.assertAlmostEqual(res["capital_deployed"], 66.70, places=4)
+        self.assertAlmostEqual(res["net_pnl"], 13.30, places=4)
+        # Latency changes nothing about size.
+        fast = simulate_execution(levels, 2, BacktestConfig(latency_ms=0.0, queue_haircut=0.80, days_to_expiry=1.0))
+        self.assertEqual(fast["capital_deployed"], res["capital_deployed"])
 
     def test_config_validation(self):
         # Negative latency
@@ -45,6 +48,12 @@ class TestBacktest(unittest.TestCase):
         # Invalid queue haircut (outside 0..1)
         with self.assertRaises(ValueError):
             BacktestConfig(queue_haircut=1.5)
+
+        # Correlation outside 0..1, negative slippage
+        with self.assertRaises(ValueError):
+            BacktestConfig(leg_correlation=1.2)
+        with self.assertRaises(ValueError):
+            BacktestConfig(unwind_slippage=-0.01)
 
         # Negative fee multiplier, non-positive balance precision
         with self.assertRaises(ValueError):

@@ -76,7 +76,7 @@ class TestFeed(unittest.TestCase):
 
             self.assertEqual(summary["total_snapshots"], 1)
             self.assertEqual(summary["total_trades_executed"], 1)
-            self.assertGreater(summary["cumulative_pnl"], 0.0)
+            self.assertGreater(summary["planned_profit"], 0.0)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)

@@ -3,7 +3,7 @@
 # All-In-One Demonstration & Validation Runner
 # ==============================================================================
 # Executes the entire prediction market arbitrage suite in sequence:
-#   1. Unit Test Suite (144 automated test cases)
+#   1. Unit Test Suite (175 automated test cases)
 #   2. Synthetic Fixture Replay (1-minute snapshots, not Kalshi data)
 #   3. Microstructure Benchmark & Diminishing Return Capacity Curve
 #   4. Live Kalshi Public Exchange Scanner
@@ -23,7 +23,7 @@ echo -e "${BOLD}${CYAN}  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - SHOWCASE R
 echo -e "${BOLD}${CYAN}======================================================================${RESET}"
 
 # 1. Automated Test Suite
-echo -e "\n${BOLD}${YELLOW}[STEP 1/4] Running Automated Test Suite (144 Test Cases)...${RESET}"
+echo -e "\n${BOLD}${YELLOW}[STEP 1/4] Running Automated Test Suite (175 Test Cases)...${RESET}"
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 2. Synthetic Fixture Replay

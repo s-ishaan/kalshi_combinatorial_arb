@@ -60,7 +60,7 @@ class ReplayCase(unittest.TestCase):
         return ReplayHarness(replay_file_path=path, config=BacktestConfig(**params), capital_cap=cap)
 
     def trades(self, summary):
-        return [(t["timestamp"], t["basket"], t["capital_deployed"], t["net_pnl"]) for t in summary["trade_records"]]
+        return [(t["timestamp"], t["basket"], t["capital_deployed"], t["planned_profit"]) for t in summary["trade_records"]]
 
 
 class TestUsedDepth(ReplayCase):
@@ -238,15 +238,15 @@ class TestReporting(ReplayCase):
         more = book(no_bids=[(0.60, 150)])
         h = self.harness([snapshot(1, YES_100, YES_100), snapshot(2, more, more)])
         s = h.run()
-        self.assertEqual([round(t["net_return"], 6) for t in s["trade_records"]], [0.199616, 0.199616])
-        self.assertAlmostEqual(s["session_return"], 24.96 / 125.04, places=6)
+        self.assertEqual([round(t["planned_return"], 6) for t in s["trade_records"]], [0.199616, 0.199616])
+        self.assertAlmostEqual(s["planned_session_return"], 24.96 / 125.04, places=6)
         self.assertNotIn("average_aroc", s)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             h.print_report()
         text = out.getvalue()
-        self.assertIn("Session Return:          19.96% (total profit / total capital deployed; not annualised)", text)
-        self.assertIn("|   19.96% | YES verified", text)
+        self.assertIn("Session Return:          planned 19.96% (all legs fill), expected 19.96% (rho 0); not annualised", text)
+        self.assertIn("|   $16.64 |   19.96% |   $16.64 |", text)
         self.assertIn("Opportunity Snapshots:   2 (YES 2, NO 0", text)
         self.assertIn("Opportunity Episodes:    YES 1, NO 0", text)
         self.assertNotIn("AROC", text)

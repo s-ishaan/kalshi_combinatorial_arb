@@ -13,6 +13,7 @@ import time
 from typing import Optional
 
 from book import OrderBook, ContractType, Side
+from legrisk import LegRiskModel, legs_from_plan, plan_basket
 from solver import solve_combinatorial_arbitrage, solve_no_basket
 from backtest import BacktestConfig, simulate_execution, generate_capacity_curve, top_of_book_edge
 from feed import (
@@ -31,11 +32,57 @@ from coverage import check_coverage, load_allowlist, step_entry_for_series
 from fees import effective_fee_settings, is_supported_fee_type
 
 
-def run_benchmark() -> None:
-    """Runs the 5-stage FOMC simulation benchmark with capacity curves."""
+# Assumed execution parameters (CLI defaults). None of these is measured.
+DEFAULT_LATENCY_MS = 25.0
+DEFAULT_HALF_LIFE_MS = 45.0
+DEFAULT_QUEUE_HAIRCUT = 0.75
+DEFAULT_LEG_CORRELATION = 0.0
+DEFAULT_UNWIND_SLIPPAGE = 0.01
+DEFAULT_REPLAY_CAPITAL = 500.0
+
+
+def assumed_config(
+    latency_ms: float = DEFAULT_LATENCY_MS,
+    half_life_ms: float = DEFAULT_HALF_LIFE_MS,
+    queue_haircut: float = DEFAULT_QUEUE_HAIRCUT,
+    leg_correlation: float = DEFAULT_LEG_CORRELATION,
+    unwind_slippage: float = DEFAULT_UNWIND_SLIPPAGE,
+    days_to_expiry: float = 1.0,
+) -> BacktestConfig:
+    return BacktestConfig(
+        latency_ms=latency_ms,
+        half_life_ms=half_life_ms,
+        queue_haircut=queue_haircut,
+        fee_multiplier=1.0,
+        days_to_expiry=days_to_expiry,
+        annual_hurdle_rate=0.15,
+        leg_correlation=leg_correlation,
+        unwind_slippage=unwind_slippage,
+    )
+
+
+def _assumptions_line(config: BacktestConfig) -> str:
+    return (
+        f"latency {config.latency_ms:g} ms, half-life {config.half_life_ms:g} ms "
+        f"(leg fill probability p = {config.leg_fill_probability:.6f}), queue haircut {config.queue_haircut:g}, "
+        f"leg correlation {config.leg_correlation:g}, unwind slippage ${config.unwind_slippage:.2f}"
+    )
+
+
+def _dollars(x: float) -> str:
+    return f"{'-' if x < 0 else ''}${abs(x):,.2f}"
+
+
+def run_benchmark(config: Optional[BacktestConfig] = None) -> None:
+    """Runs the FOMC benchmark: full-book plan, leg-risk distribution and capacity curve."""
     print("=" * 76)
     print("  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - BENCHMARK RUN")
     print("=" * 76)
+
+    days_to_expiry = 2.0
+    hurdle_rate = 0.15
+    base = config or assumed_config()
+    config = BacktestConfig(**{**base.__dict__, "days_to_expiry": days_to_expiry, "annual_hurdle_rate": hurdle_rate})
 
     outcome_labels = {
         0: "Fed Cut >= 50 bps",
@@ -69,6 +116,10 @@ def run_benchmark() -> None:
     book.add_direct_yes_ask(outcome_idx=2, price=0.24, quantity=250.0)
     book.add_synthetic_no_bid(outcome_idx=2, no_bid_price=0.72, quantity=350.0)
 
+    # Resting YES bids, which a filled YES leg would be unwound into.
+    for outcome_idx, bid in enumerate((0.16, 0.46, 0.22)):
+        book.add_yes_bid(outcome_idx, bid, 300.0)
+
     canonical_asks = book.get_canonical_asks()
     print("\n[2] Aggregated Canonical YES Ask Liquidity:")
     print(f"    {'Outcome':<22} | {'Price':<8} | {'Depth (Contracts)':<18}")
@@ -76,6 +127,9 @@ def run_benchmark() -> None:
     for lvl in canonical_asks:
         label = outcome_labels[lvl.outcome_idx]
         print(f"    {label:<22} | ${lvl.price:<7.2f} | {lvl.quantity:<18.1f}")
+    print("    Resting YES bids (for unwinding): " + ", ".join(
+        f"{outcome_labels[m]} ${p:.2f} x {q:g}" for m, levels in book.get_bids(ContractType.YES).items() for p, q in levels
+    ))
 
     top_prices = [
         min(lvl.price for lvl in canonical_asks if lvl.outcome_idx == m)
@@ -84,10 +138,7 @@ def run_benchmark() -> None:
     top_sum = sum(top_prices)
     print(f"\n    Top-of-Book Implied Sum: ${top_sum:.2f} (Synthetic discount: ${(1.0 - top_sum):.2f})")
 
-    print("\n[3] Solving Combinatorial Arbitrage (HiGHS LP Solver):")
-    days_to_expiry = 2.0
-    hurdle_rate = 0.15
-
+    print("\n[3] Solving Combinatorial Arbitrage on the Full Displayed Book (HiGHS LP Solver):")
     solver_res = solve_combinatorial_arbitrage(
         num_outcomes=num_outcomes,
         levels=canonical_asks,
@@ -97,42 +148,51 @@ def run_benchmark() -> None:
     )
 
     if not solver_res["arbitrage_found"]:
-        print("    [!] No risk-free arbitrage satisfying hurdle rate found.")
+        print("    [!] No arbitrage satisfying the hurdle rate found.")
         return
 
     print("    Arbitrage Detected:     YES")
-    print(f"    Gross Guaranteed Payout: ${solver_res['guaranteed_payout']:,.2f}")
+    print(f"    Gross Guaranteed Payout: ${solver_res['guaranteed_payout']:,.2f} (if every leg fills)")
     print(f"    Total Acquisition Cost:  ${solver_res['total_cost']:,.2f} (including ${solver_res['total_fees']:,.2f} Kalshi taker fees, M=1.0)")
-    print(f"    Net Risk-Free Profit:    ${solver_res['net_profit']:,.2f}")
+    print(f"    Planned Net Profit:      ${solver_res['net_profit']:,.2f} (full displayed book, all legs fill)")
 
     print("\n    Extracted Arrow-Debreu State Prices (Implied Risk-Neutral Probabilities):")
     for m, prob in enumerate(solver_res["state_prices"]):
         print(f"      P({outcome_labels[m]}): {prob * 100:.2f}%")
     print(f"      Total Probability Mass: {sum(solver_res['state_prices']) * 100:.2f}%")
 
-    print("\n[4] Simulating Realistic Execution Under Latency & Queue Competition:")
-    config = BacktestConfig(
-        latency_ms=25.0,
-        half_life_ms=45.0,
-        queue_haircut=0.75,
-        fee_multiplier=1.0,
-        days_to_expiry=days_to_expiry,
-        annual_hurdle_rate=hurdle_rate,
+    print("\n[4] Leg Risk: Planned on Queue-Haircut Depth, Legs May Not All Fill (no capital cap):")
+    print(f"    Assumed: {_assumptions_line(config)}")
+    plan = plan_basket(
+        canonical_asks, num_outcomes, "yes", queue_haircut=config.queue_haircut,
+        fee_multiplier=1.0, days_to_expiry=days_to_expiry, annual_hurdle_rate=hurdle_rate,
     )
+    if not plan["arbitrage_found"]:
+        print("    [!] No arbitrage on haircut depth.")
+    else:
+        model = LegRiskModel(
+            legs_from_plan(plan, book.get_bids(ContractType.YES)), "yes", num_outcomes,
+            planned_profit=plan["net_profit"], planned_cost=plan["total_cost"],
+            queue_haircut=config.queue_haircut, unwind_slippage=config.unwind_slippage,
+        )
+        p = config.leg_fill_probability
+        print(f"    Planned Cost:              ${plan['total_cost']:,.2f} ({len(model.legs)} legs: "
+              + ", ".join(f"{c:g}" for c in plan["contracts_per_outcome"]) + " contracts)")
+        print(f"    Planned Profit (all legs fill): ${plan['net_profit']:,.2f}")
+        be = model.break_even_p()
+        print(f"    Break-even Leg Fill p (rho 0): {'none' if be is None else f'{be:.3f}'}")
+        print(f"    {'rho':>4} | {'Expected':>9} | {'P(loss)':>7} | {'P(all fill)':>11} | {'5th pct':>9} | {'Median':>9} | {'95th pct':>9} | {'Worst':>9}")
+        for rho in sorted({0.0, 0.5, 1.0, config.leg_correlation}):
+            d = model.distribution(p, rho)
+            print(
+                f"    {rho:>4g} | {_dollars(d['expected_pnl']):>9} | {d['p_loss']:>7.3f} | {d['p_all_fill']:>11.3f} | "
+                f"{_dollars(d['p5']):>9} | {_dollars(d['p50']):>9} | {_dollars(d['p95']):>9} | {_dollars(d['worst_case']):>9}"
+            )
+        d0 = model.distribution(p, 0.0)
+        print(f"    Worst case if unsold, marked contracts end up worth 0: {_dollars(d0['worst_case_unsold_zero'])}"
+              + (f" (up to {d0['max_unsold_contracts']:g} contracts unsold, marked)" if d0["max_unsold_contracts"] else ""))
 
-    sim_res = simulate_execution(
-        levels=canonical_asks,
-        num_outcomes=num_outcomes,
-        config=config,
-    )
-
-    print(f"    Execution Survival Prob: {sim_res['survival_prob'] * 100:.2f}%  (Half-life: {config.half_life_ms}ms, Delay: {config.latency_ms}ms)")
-    print(f"    Effective Fill Factor:   {sim_res['effective_fill_factor'] * 100:.2f}% (Queue Haircut: {config.queue_haircut * 100:.0f}%)")
-    print(f"    Realized Capital Deployed: ${sim_res['capital_deployed']:,.2f}")
-    print(f"    Realized Net PnL:          ${sim_res['net_pnl']:,.2f}")
-    print(f"    Annualized Return (AROC):   {sim_res['aroc']:.2f}x (Annualized across {days_to_expiry} days)")
-
-    print("\n[5] Capital Capacity Curve & Market Impact Analysis:")
+    print("\n[5] Capital Capacity Curve & Market Impact Analysis (assumes all legs fill):")
     capital_brackets = [25.0, 50.0, 75.0, 100.0, 150.0, 250.0]
     curve = generate_capacity_curve(
         levels=canonical_asks,
@@ -151,13 +211,18 @@ def run_benchmark() -> None:
             f"{row['aroc']:8.2f}x | "
             f"{row['marginal_aroc']:13.2f}x"
         )
+    print("    (Net PnL here is planned: it assumes every leg fills. See [4] for the distribution.)")
 
     print("\n" + "=" * 76)
     print("  SIMULATION RUN COMPLETED SUCCESSFULLY")
     print("=" * 76)
 
 
-def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
+def run_replay(
+    file_path: str = "data/synthetic_replay_sp500.jsonl",
+    config: Optional[BacktestConfig] = None,
+    capital: Optional[float] = DEFAULT_REPLAY_CAPITAL,
+) -> None:
     """Replays order book snapshots from a JSONL file (by default, the synthetic fixture)."""
     print("=" * 76)
     label = dataset_source_label(file_path)
@@ -165,16 +230,10 @@ def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
     print("=" * 76)
     print(f"  Source Dataset: {file_path}")
 
-    config = BacktestConfig(
-        latency_ms=25.0,
-        half_life_ms=45.0,
-        queue_haircut=0.75,
-        fee_multiplier=1.0,
-        days_to_expiry=1.0,
-        annual_hurdle_rate=0.15,
-    )
+    config = config or assumed_config()
+    print(f"  Assumed: {_assumptions_line(config)}")
 
-    harness = ReplayHarness(replay_file_path=file_path, config=config, capital_cap=500.0)
+    harness = ReplayHarness(replay_file_path=file_path, config=config, capital_cap=capital)
     harness.run()
     harness.print_report()
 
@@ -348,6 +407,20 @@ def main() -> None:
         "--limit", type=int, default=5,
         help="Events to scan (for --mode live, default 5)",
     )
+    # Execution assumptions (replay and benchmark). None of these is measured.
+    parser.add_argument("--latency-ms", type=float, default=DEFAULT_LATENCY_MS,
+                        help=f"Assumed order latency in ms (default {DEFAULT_LATENCY_MS:g})")
+    parser.add_argument("--half-life-ms", type=float, default=DEFAULT_HALF_LIFE_MS,
+                        help=f"Assumed half-life of a displayed opportunity in ms (default {DEFAULT_HALF_LIFE_MS:g}); "
+                             "each leg fills with p = 0.5 ** (latency / half-life)")
+    parser.add_argument("--queue-haircut", type=float, default=DEFAULT_QUEUE_HAIRCUT,
+                        help=f"Assumed share of displayed depth a basket is sized on (default {DEFAULT_QUEUE_HAIRCUT:g})")
+    parser.add_argument("--leg-correlation", type=float, default=DEFAULT_LEG_CORRELATION,
+                        help="Assumed rho in [0, 1]: chance one draw decides every leg's fill (default 0)")
+    parser.add_argument("--unwind-slippage", type=float, default=DEFAULT_UNWIND_SLIPPAGE,
+                        help=f"Assumed $ below the bid when unwinding a filled leg (default {DEFAULT_UNWIND_SLIPPAGE:g})")
+    parser.add_argument("--capital", type=float, default=DEFAULT_REPLAY_CAPITAL,
+                        help=f"Session capital limit for --mode replay (default {DEFAULT_REPLAY_CAPITAL:g}; 0 or less = no limit)")
     parser.add_argument("--event", type=str, help="Event ticker to record (for --mode record)")
     parser.add_argument(
         "--interval", type=float, default=60.0,
@@ -378,12 +451,23 @@ def main() -> None:
         )
         return
 
+    try:
+        config = assumed_config(
+            latency_ms=args.latency_ms,
+            half_life_ms=args.half_life_ms,
+            queue_haircut=args.queue_haircut,
+            leg_correlation=args.leg_correlation,
+            unwind_slippage=args.unwind_slippage,
+        )
+    except ValueError as e:
+        parser.error(str(e))
+
     if args.mode == "replay":
-        run_replay(args.dataset)
+        run_replay(args.dataset, config=config, capital=args.capital if args.capital > 0 else None)
     elif args.mode == "live":
         run_live_scanner(limit=args.limit)
     elif args.mode == "benchmark":
-        run_benchmark()
+        run_benchmark(config)
 
 
 if __name__ == "__main__":

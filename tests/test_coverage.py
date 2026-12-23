@@ -323,10 +323,10 @@ class TestReplayCoverage(unittest.TestCase):
         v, a = summary["by_coverage"]["verified"], summary["by_coverage"]["assumed"]
         self.assertEqual((v["snapshots"], v["trades"]), (2, 2))
         self.assertEqual((a["snapshots"], a["trades"]), (3, 3))
-        per_trade = v["net_pnl"] / 2
+        per_trade = v["planned_profit"] / 2
         self.assertGreater(per_trade, 0)
-        self.assertAlmostEqual(a["net_pnl"], 3 * per_trade, places=4)
-        self.assertAlmostEqual(summary["cumulative_pnl"], v["net_pnl"] + a["net_pnl"], places=4)
+        self.assertAlmostEqual(a["planned_profit"], 3 * per_trade, places=4)
+        self.assertAlmostEqual(summary["planned_profit"], v["planned_profit"] + a["planned_profit"], places=4)
         self.assertEqual(summary["coverage_skipped"], {GAP: 0, OVERLAP: 0, UNVERIFIED: 0})
         self.assertEqual([t["coverage_status"] for t in summary["trade_records"]],
                          [VERIFIED, ASSUMED, ASSUMED, VERIFIED, ASSUMED])
@@ -337,7 +337,7 @@ class TestReplayCoverage(unittest.TestCase):
         self.assertIn("YES Solved Snapshots:    verified 2, assumed 3", text)
         self.assertIn("YES verified: 2 trades", text)
         self.assertIn("YES assumed:  3 trades", text)
-        self.assertIn(f"net PnL ${a['net_pnl']:,.2f}", text)
+        self.assertIn(f"planned profit (all legs fill) ${a['planned_profit']:,.2f}", text)
         self.assertIn("CONDITIONAL: whole-degree settlement assumed from history; not risk-free", text)
 
 

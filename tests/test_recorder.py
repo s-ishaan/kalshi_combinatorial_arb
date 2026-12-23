@@ -419,15 +419,15 @@ class TestRecorder(unittest.TestCase):
         """
         _, s1 = self._replay(self._write_snaps("m1.jsonl", [{"fee_type": "quadratic", "fee_multiplier": 1}]))
         _, s0 = self._replay(self._write_snaps("m0.jsonl", [{"fee_type": "quadratic", "fee_multiplier": 0}]))
-        self.assertAlmostEqual(s1["cumulative_pnl"], 16.64, places=4)
-        self.assertAlmostEqual(s0["cumulative_pnl"], 20.00, places=4)
+        self.assertAlmostEqual(s1["planned_profit"], 16.64, places=4)
+        self.assertAlmostEqual(s0["planned_profit"], 20.00, places=4)
         self.assertEqual(s1["fee_notes"], [])
 
     def test_replay_missing_multiplier_assumes_one(self):
         path = self._write_snaps("missing.jsonl", [{}, {"fee_type": None, "fee_multiplier": None}])
         harness, summary = self._replay(path)
         # The second snapshot repeats the first's book, whose depth the first trade used.
-        self.assertAlmostEqual(summary["cumulative_pnl"], 16.64, places=4)
+        self.assertAlmostEqual(summary["planned_profit"], 16.64, places=4)
         self.assertEqual(summary["total_trades_executed"], 1)
         self.assertEqual(summary["fee_notes"], ["fee multiplier: assumed 1.0", "fee type: assumed quadratic"])
         out = io.StringIO()

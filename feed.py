@@ -12,9 +12,18 @@ import time
 import urllib.request
 import urllib.error
 
-from book import BookLevel, OrderBook
+from book import BookLevel, ContractType, OrderBook
 from solver import NO_BASKET, YES_BASKET, solve_combinatorial_arbitrage
-from backtest import BacktestConfig, effective_fill_factor, simulate_execution, top_of_book_edge
+from backtest import BacktestConfig, simulate_execution, sizing_factor, top_of_book_edge
+from legrisk import (
+    DEFAULT_MC_PATHS,
+    DEFAULT_SEED,
+    LegRiskModel,
+    legs_from_plan,
+    plan_basket,
+    session_distribution,
+    summarize,
+)
 from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
 from coverage import (
     SOLVABLE_STATUSES,
@@ -696,17 +705,34 @@ def print_recording_summary(summary: Dict[str, Any]) -> None:
 
 @dataclass
 class ReplayTradeRecord:
+    """
+    One planned trade. Its planned figures assume every leg fills; the leg-risk fields
+    are its P&L distribution at the replay's leg correlation (legrisk.py).
+    """
     timestamp: float
     iso_time: str
-    net_pnl: float
-    capital_deployed: float
-    guaranteed_payout: float
-    net_return: float          # net_pnl / capital_deployed, not annualised
-    survival_prob: float
+    planned_profit: float      # if all legs fill; never "realized"
+    capital_deployed: float    # the full planned cost, locked whether or not legs fill
+    guaranteed_payout: float   # if all legs fill
+    planned_return: float      # planned_profit / capital_deployed, not annualised
+    leg_fill_probability: float
     state_prices: List[float]
     days_to_expiry: float = 0.0
     coverage_status: str = "verified"   # the snapshot's coverage status
     basket: str = "yes"                 # "yes" or "no"
+    legs: int = 0
+    expected_pnl: float = 0.0
+    p_loss: float = 0.0
+    p_all_fill: float = 0.0
+    p5: float = 0.0
+    p50: float = 0.0
+    p95: float = 0.0
+    worst_case: float = 0.0              # unsold contracts marked at best bid - slippage
+    worst_case_unsold_zero: float = 0.0  # if unsold contracts end up worth 0
+    unsold_contracts: float = 0.0        # most contracts left unsold, marked, in any pattern
+    break_even_p: Optional[float] = None
+    negative_ev: bool = False
+    method: str = "exact"
 
 
 # Trade/edge sets reported separately by the replay.
@@ -736,6 +762,12 @@ def no_basket_allowed(mutually_exclusive: Any, coverage_status: str) -> Tuple[bo
     if coverage_status == "overlap":
         return False, "overlap"
     return True, None
+
+
+def _money(x: float, width: int = 9) -> str:
+    """Signed dollars right-aligned in width, e.g. '  -$6.65'."""
+    text = f"{'-' if x < 0 else ''}${abs(x):,.2f}"
+    return f"{text:>{width}}"
 
 
 class ReplayHarness:
@@ -784,6 +816,8 @@ class ReplayHarness:
         self.fee_multipliers_used: Set[float] = set()
         # (basket) -> {(market ticker, price): used contracts}; see run().
         self.used_depth: Dict[str, Dict[Tuple[str, float], float]] = {YES_BASKET: {}, NO_BASKET: {}}
+        # rho -> each trade's P&L distribution (for session summaries)
+        self._trade_dists: Dict[float, List[Dict[str, Any]]] = {}
         self.capital_deployed_so_far: float = 0.0
 
     def run(self) -> Dict[str, Any]:
@@ -865,7 +899,9 @@ class ReplayHarness:
         self.fee_multipliers_used = set()
         self.used_depth = {YES_BASKET: {}, NO_BASKET: {}}
         self.capital_deployed_so_far = 0.0
-        fill_factor = effective_fill_factor(self.config)
+        self._trade_dists = {rho: [] for rho in self.session_rhos}
+        haircut = sizing_factor(self.config)
+        p_fill = self.config.leg_fill_probability
 
         with open(self.replay_file_path, "r", encoding="utf-8") as f:
             for line_idx, line in enumerate(f):
@@ -988,41 +1024,90 @@ class ReplayHarness:
                         else max(0.0, self.capital_cap - self.capital_deployed_so_far)
                     )
 
-                    # Run realistic simulated execution with latency and queue haircut
-                    sim = simulate_execution(
-                        levels=available,
-                        num_outcomes=num_outcomes,
-                        config=snapshot_config,
-                        capital_cap=remaining,
-                        basket=basket,
+                    # Plan on displayed depth * queue_haircut (latency doesn't shrink size).
+                    plan = plan_basket(
+                        available,
+                        num_outcomes,
+                        basket,
+                        queue_haircut=haircut,
+                        fee_multiplier=fee_multiplier,
+                        days_to_expiry=days,
+                        annual_hurdle_rate=snapshot_config.annual_hurdle_rate,
+                        max_capital=remaining,
+                        balance_precision=snapshot_config.balance_precision,
+                        fee_type=fee_type,
                     )
 
-                    if sim["executed"] and sim["net_pnl"] > 1e-4:
+                    if plan["arbitrage_found"] and plan["net_profit"] > 1e-4:
+                        # State follows the plan, not random fills: used depth grows by the
+                        # planned contracts / haircut, and the full planned cost is locked.
                         used = self.used_depth[basket]
-                        for key, taken in zip(keys, sim["allocations"]):
-                            if taken > 0 and fill_factor > 0:
-                                used[key] = min(displayed[key], used.get(key, 0.0) + taken / fill_factor)
-                        self.capital_deployed_so_far += sim["capital_deployed"]
-                        self.trade_log.append(
-                            ReplayTradeRecord(
-                                timestamp=ts,
-                                iso_time=iso_time,
-                                net_pnl=sim["net_pnl"],
-                                capital_deployed=sim["capital_deployed"],
-                                guaranteed_payout=sim["guaranteed_payout"],
-                                net_return=round(sim["net_pnl"] / sim["capital_deployed"], 6)
-                                if sim["capital_deployed"] > 0 else 0.0,
-                                survival_prob=sim["survival_prob"],
-                                state_prices=sim.get("state_prices", []),
-                                days_to_expiry=round(days, 6),
-                                coverage_status=coverage.status,
-                                basket=basket,
-                            )
-                        )
+                        for key, taken in zip(keys, plan["allocations"]):
+                            if taken > 0 and haircut > 0:
+                                used[key] = min(displayed[key], used.get(key, 0.0) + taken / haircut)
+                        cost = plan["total_cost"]
+                        self.capital_deployed_so_far += cost
+                        self.trade_log.append(self._trade_record(
+                            plan, book, basket, num_outcomes, fee_multiplier, p_fill,
+                            ts, iso_time, days, coverage.status,
+                        ))
                 if snapshot_has_opportunity:
                     self.snapshots_with_opportunity += 1
 
         return self.get_summary()
+
+    # Session summaries are reported at these leg correlations (plus the config's).
+    session_rhos = (0.0, 0.5, 1.0)
+
+    def _trade_record(
+        self, plan, book, basket, num_outcomes, fee_multiplier, p_fill, ts, iso_time, days, coverage_status
+    ) -> "ReplayTradeRecord":
+        bids = book.get_bids(ContractType.YES if basket == YES_BASKET else ContractType.NO)
+        model = LegRiskModel(
+            legs_from_plan(plan, bids), basket, num_outcomes,
+            planned_profit=plan["net_profit"], planned_cost=plan["total_cost"],
+            queue_haircut=sizing_factor(self.config),
+            unwind_slippage=self.config.unwind_slippage,
+            fee_multiplier=fee_multiplier,
+            mc_paths=DEFAULT_MC_PATHS, seed=DEFAULT_SEED,
+        )
+        rho = self.config.leg_correlation
+        rhos = sorted(set(self.session_rhos) | {rho})
+        dists = {r: model.distribution(p_fill, r) for r in rhos}
+        for r in rhos:
+            self._trade_dists.setdefault(r, []).append(dists[r])
+        d = summarize(dists[rho])
+        cost = plan["total_cost"]
+        return ReplayTradeRecord(
+            timestamp=ts,
+            iso_time=iso_time,
+            planned_profit=round(plan["net_profit"], 4),
+            capital_deployed=round(cost, 4),
+            guaranteed_payout=round(plan["guaranteed_payout"], 4),
+            planned_return=round(plan["net_profit"] / cost, 6) if cost > 0 else 0.0,
+            leg_fill_probability=round(p_fill, 6),
+            state_prices=plan.get("state_prices", []),
+            days_to_expiry=round(days, 6),
+            coverage_status=coverage_status,
+            basket=basket,
+            legs=d["legs"],
+            expected_pnl=d["expected_pnl"],
+            p_loss=d["p_loss"],
+            p_all_fill=d["p_all_fill"],
+            p5=d["p5"],
+            p50=d["p50"],
+            p95=d["p95"],
+            worst_case=d["worst_case"],
+            worst_case_unsold_zero=d["worst_case_unsold_zero"],
+            unsold_contracts=d["max_unsold_contracts"],
+            break_even_p=model.break_even_p(),
+            negative_ev=d["expected_pnl"] < 0,
+            method=d["method"],
+        )
+
+    def session_leg_risk(self, rho: float) -> Dict[str, Any]:
+        """Session P&L distribution at a leg correlation, trades independent of each other."""
+        return session_distribution(self._trade_dists.get(rho, []), paths=DEFAULT_MC_PATHS, seed=DEFAULT_SEED)
 
     @staticmethod
     def _is_opportunity(levels: List[BookLevel], num_outcomes: int, config: BacktestConfig, basket: str) -> bool:
@@ -1068,20 +1153,19 @@ class ReplayHarness:
             rec["best"], rec["best_timestamp"], rec["best_iso_time"] = edge, ts, iso_time
 
     def get_summary(self) -> Dict[str, Any]:
-        """Calculates aggregated performance and risk metrics over the replay session."""
-        total_pnl = sum(t.net_pnl for t in self.trade_log)
+        """
+        Aggregates the session. Planned figures assume every leg fills; expected P&L and
+        the leg-risk fields come from legrisk.py at the config's leg correlation.
+        """
+        total_planned = sum(t.planned_profit for t in self.trade_log)
+        total_expected = sum(t.expected_pnl for t in self.trade_log)
         total_capital = sum(t.capital_deployed for t in self.trade_log)
-        session_return = total_pnl / total_capital if total_capital > 0 else 0.0
-        avg_survival = (
-            sum(t.survival_prob for t in self.trade_log) / len(self.trade_log)
-            if self.trade_log
-            else 0.0
-        )
 
         def totals(trades: List[ReplayTradeRecord]) -> Dict[str, Any]:
             return {
                 "trades": len(trades),
-                "net_pnl": round(sum(t.net_pnl for t in trades), 4),
+                "planned_profit": round(sum(t.planned_profit for t in trades), 4),
+                "expected_pnl": round(sum(t.expected_pnl for t in trades), 4),
                 "capital_deployed": round(sum(t.capital_deployed for t in trades), 4),
             }
 
@@ -1103,6 +1187,8 @@ class ReplayHarness:
             name: {**rec, "best": None if rec["best"] is None else round(rec["best"], 6)}
             for name, rec in self.edges.items()
         }
+        rhos = sorted(set(self.session_rhos) | {self.config.leg_correlation})
+        cfg = self.config
 
         return {
             "total_snapshots": self.total_snapshots_processed,
@@ -1125,11 +1211,23 @@ class ReplayHarness:
             "opportunity_snapshots": dict(self.opportunity_snapshots),
             "opportunity_episodes": dict(self.episodes),
             "total_trades_executed": len(self.trade_log),
-            "cumulative_pnl": round(total_pnl, 4),
+            "planned_profit": round(total_planned, 4),
+            "expected_pnl": round(total_expected, 4),
             "total_capital_deployed": round(total_capital, 4),
-            "session_return": round(session_return, 6),
-            "average_survival_prob": round(avg_survival, 4),
-            "trade_records": [t.__dict__ for t in self.trade_log],
+            "planned_session_return": round(total_planned / total_capital, 6) if total_capital > 0 else 0.0,
+            "expected_session_return": round(total_expected / total_capital, 6) if total_capital > 0 else 0.0,
+            "negative_ev_trades": sum(1 for t in self.trade_log if t.negative_ev),
+            "assumed_parameters": {
+                "latency_ms": cfg.latency_ms,
+                "half_life_ms": cfg.half_life_ms,
+                "leg_fill_probability": round(cfg.leg_fill_probability, 6),
+                "queue_haircut": cfg.queue_haircut,
+                "leg_correlation": cfg.leg_correlation,
+                "unwind_slippage": cfg.unwind_slippage,
+                "capital_cap": self.capital_cap,
+            },
+            "session_leg_risk": {rho: self.session_leg_risk(rho) for rho in rhos},
+            "trade_records": [dict(t.__dict__) for t in self.trade_log],
         }
 
     @property
@@ -1140,6 +1238,8 @@ class ReplayHarness:
     def print_report(self) -> None:
         """Prints a performance and trade execution summary."""
         summary = self.get_summary()
+        params = summary["assumed_parameters"]
+        rho = params["leg_correlation"]
         print("\n" + "=" * 76)
         print(f"  {summary['source_label']} REPLAY - EXECUTION REPORT")
         print("=" * 76)
@@ -1174,19 +1274,32 @@ class ReplayHarness:
             print(f"  Fee Assumptions:         {'; '.join(summary['fee_notes'])}")
         if summary["expiry_notes"]:
             print(f"  Expiry Assumptions:      {'; '.join(summary['expiry_notes'])}")
+        print(
+            f"  Leg Fill Probability (assumed): {params['leg_fill_probability'] * 100:.2f}% per leg "
+            f"(latency {params['latency_ms']:g} ms, half-life {params['half_life_ms']:g} ms)"
+        )
+        cap = "none" if params["capital_cap"] is None else f"${params['capital_cap']:,.2f}"
+        print(
+            f"  Other Assumptions:       queue haircut {params['queue_haircut']:g}, leg correlation {rho:g}, "
+            f"unwind slippage ${params['unwind_slippage']:.2f}, session capital {cap}"
+        )
         opp, eps = summary["opportunity_snapshots"], summary["opportunity_episodes"]
         print(
             f"  Opportunity Snapshots:   {summary['snapshots_with_opportunity']} "
             f"(YES {opp['yes']}, NO {opp['no']}; full displayed book, ignoring used depth and cap)"
         )
         print(f"  Opportunity Episodes:    YES {eps['yes']}, NO {eps['no']}")
-        print(f"  Trades Executed:         {summary['total_trades_executed']}")
-        print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")
-        print(f"  Total Capital Deployed:  ${summary['total_capital_deployed']:,.2f}")
+        print(f"  Trades Planned:          {summary['total_trades_executed']}"
+              + (f" ({summary['negative_ev_trades']} with negative expected P&L, flagged)"
+                 if summary["negative_ev_trades"] else ""))
+        print(f"  Capital Locked:          ${summary['total_capital_deployed']:,.2f} (full planned cost, whether or not legs fill)")
         by_set = summary["by_set"]
         for name, title in (("yes_verified", "YES verified:"), ("yes_assumed", "YES assumed: "), ("no", "NO basket:   ")):
             t = by_set[name]
-            print(f"  {title} {t['trades']} trades, ${t['capital_deployed']:,.2f} deployed, net PnL ${t['net_pnl']:,.2f}")
+            print(
+                f"  {title} {t['trades']} trades, ${t['capital_deployed']:,.2f} locked, planned profit (all legs fill) "
+                f"{_money(t['planned_profit']).strip()}, expected P&L {_money(t['expected_pnl']).strip()} (rho {rho:g})"
+            )
             if name == "yes_assumed":
                 for label in summary["assumptions"]:
                     print(f"    ({label}; not risk-free)")
@@ -1203,25 +1316,41 @@ class ReplayHarness:
                     f"positive in {e['positive_snapshots']} of {e['snapshots_with_edge']} snapshots"
                 )
         print(
-            f"  Session Return:          {summary['session_return'] * 100:.2f}% "
-            "(total profit / total capital deployed; not annualised)"
+            f"  Session Return:          planned {summary['planned_session_return'] * 100:.2f}% (all legs fill), "
+            f"expected {summary['expected_session_return'] * 100:.2f}% (rho {rho:g}); not annualised"
         )
+        print("  Session Leg Risk (trades independent; percentiles simulated, fixed seed):")
+        print(f"    {'rho':>4} | {'Planned':>9} | {'Expected':>9} | {'P(loss)':>7} | {'5th pct':>9} | {'Median':>9} | {'95th pct':>9} | {'Worst':>9}")
+        for r, sd in summary["session_leg_risk"].items():
+            print(
+                f"    {r:>4g} | {_money(sd['planned_profit'])} | {_money(sd['expected_pnl'])} | {sd['p_loss']:>7.3f} | "
+                f"{_money(sd['p5'])} | {_money(sd['p50'])} | {_money(sd['p95'])} | {_money(sd['worst_case'])}"
+            )
+        worst_zero = sum(t.worst_case_unsold_zero for t in self.trade_log)
+        print(f"    Worst case if unsold, marked contracts end up worth 0: {_money(worst_zero).strip()}")
         print("-" * 76)
 
         if self.trade_log:
-            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'Return':>8} | Basket")
-            print("  " + "-" * 84)
+            print(f"  Trades (planned = all legs fill; expected and risk at rho {rho:g}):")
+            print(
+                f"  {'Timestamp':<19} | {'Locked':>8} | {'Planned':>8} | {'Plan Ret':>8} | {'Expected':>8} | {'P(loss)':>7} | "
+                f"{'Worst':>8} | {'If unsold=0':>11} | {'Break-even p':>12} | Basket"
+            )
+            print("  " + "-" * 127)
             for t in self.trade_log[:10]:
+                be = "none" if t.break_even_p is None else f"{t.break_even_p:.3f}"
+                flag = "  NEGATIVE EXPECTED P&L" if t.negative_ev else ""
                 print(
-                    f"  {t.iso_time:<20} | "
-                    f"${t.capital_deployed:>9.2f} | "
-                    f"${t.guaranteed_payout:>9.2f} | "
-                    f"${t.net_pnl:>9.2f} | "
-                    f"{t.net_return * 100:>7.2f}% | "
+                    f"  {t.iso_time:<19} | ${t.capital_deployed:>7.2f} | {_money(t.planned_profit, 8)} | "
+                    f"{t.planned_return * 100:>7.2f}% | {_money(t.expected_pnl, 8)} | {t.p_loss:>7.3f} | {_money(t.worst_case, 8)} | "
+                    f"{_money(t.worst_case_unsold_zero, 11)} | {be:>12} | "
                     + ("NO" if t.basket == NO_BASKET else f"YES {t.coverage_status}")
+                    + flag
                 )
             if len(self.trade_log) > 10:
                 print(f"  ... [{len(self.trade_log) - 10} additional trades logged]")
+            print("  'Plan Ret' = planned profit / locked capital, all legs fill, not annualised.")
+            print("  'Worst' marks unsold contracts at best bid - slippage; 'If unsold=0' values them at 0.")
         else:
             print("  No executed trades during this session.")
         print("=" * 76 + "\n")
