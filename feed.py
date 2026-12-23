@@ -701,7 +701,7 @@ class ReplayTradeRecord:
     net_pnl: float
     capital_deployed: float
     guaranteed_payout: float
-    aroc: float
+    net_return: float          # net_pnl / capital_deployed, not annualised
     survival_prob: float
     state_prices: List[float]
     days_to_expiry: float = 0.0
@@ -775,7 +775,10 @@ class ReplayHarness:
         self.no_evaluated: int = 0
         self.no_refused: Dict[str, int] = {"overlap": 0, "not_mutually_exclusive": 0}
         self.edges: Dict[str, Dict[str, Any]] = {}
-        self.opportunities_detected: int = 0
+        self.snapshots_with_opportunity: int = 0
+        self.opportunity_snapshots: Dict[str, int] = {YES_BASKET: 0, NO_BASKET: 0}
+        self.episodes: Dict[str, int] = {YES_BASKET: 0, NO_BASKET: 0}
+        self._in_episode: Dict[str, bool] = {YES_BASKET: False, NO_BASKET: False}
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
         self.fee_multipliers_used: Set[float] = set()
@@ -825,6 +828,14 @@ class ReplayHarness:
         else close_time, among its markets - timestamp) / 86400 (see time_to_close). If no
         market has either, the config's days_to_expiry is used and the report says
         "days to expiry: assumed X". Snapshots at or after close are skipped and counted.
+
+        Reporting separates three things:
+          - snapshots with an opportunity: a profitable solve on the full displayed book,
+            with the haircut but ignoring used depth and the session cap;
+          - episodes: per basket, runs of consecutive snapshots on which that basket was
+            evaluated and had an opportunity (snapshots skipped for the basket don't end
+            an episode);
+          - trades, each with net return = profit / capital (not annualised).
         """
         self.trade_log.clear()
         self.total_snapshots_processed = 0
@@ -844,7 +855,10 @@ class ReplayHarness:
                    "positive_snapshots": 0, "snapshots_with_edge": 0}
             for name in BASKET_SETS
         }
-        self.opportunities_detected = 0
+        self.snapshots_with_opportunity = 0
+        self.opportunity_snapshots = {YES_BASKET: 0, NO_BASKET: 0}
+        self.episodes = {YES_BASKET: 0, NO_BASKET: 0}
+        self._in_episode = {YES_BASKET: False, NO_BASKET: False}
         self.sources = set()
         allowlist = load_allowlist()
         self.fee_notes = set()
@@ -943,6 +957,7 @@ class ReplayHarness:
                     baskets.append((NO_BASKET, book.get_no_asks()))
 
                 tickers = [m.get("ticker") or f"#{i}" for i, m in enumerate(markets)]
+                snapshot_has_opportunity = False
                 for basket, levels in baskets:
                     set_name = basket_set(basket, coverage.status)
                     self._record_edge(
@@ -951,6 +966,18 @@ class ReplayHarness:
                         ts,
                         iso_time,
                     )
+
+                    # Opportunity: the full displayed book, haircut applied, ignoring used
+                    # depth and the session cap. Episodes are runs of these per basket.
+                    opportunity = bool(levels) and self._is_opportunity(
+                        levels, num_outcomes, snapshot_config, basket
+                    )
+                    if opportunity:
+                        snapshot_has_opportunity = True
+                        self.opportunity_snapshots[basket] += 1
+                        if not self._in_episode[basket]:
+                            self.episodes[basket] += 1
+                    self._in_episode[basket] = opportunity
 
                     # Reconcile used depth with the displayed book; offer only the rest.
                     available, keys, displayed = self._available_levels(basket, levels, tickers)
@@ -976,7 +1003,6 @@ class ReplayHarness:
                             if taken > 0 and fill_factor > 0:
                                 used[key] = min(displayed[key], used.get(key, 0.0) + taken / fill_factor)
                         self.capital_deployed_so_far += sim["capital_deployed"]
-                        self.opportunities_detected += 1
                         self.trade_log.append(
                             ReplayTradeRecord(
                                 timestamp=ts,
@@ -984,7 +1010,8 @@ class ReplayHarness:
                                 net_pnl=sim["net_pnl"],
                                 capital_deployed=sim["capital_deployed"],
                                 guaranteed_payout=sim["guaranteed_payout"],
-                                aroc=sim["aroc"],
+                                net_return=round(sim["net_pnl"] / sim["capital_deployed"], 6)
+                                if sim["capital_deployed"] > 0 else 0.0,
                                 survival_prob=sim["survival_prob"],
                                 state_prices=sim.get("state_prices", []),
                                 days_to_expiry=round(days, 6),
@@ -992,8 +1019,16 @@ class ReplayHarness:
                                 basket=basket,
                             )
                         )
+                if snapshot_has_opportunity:
+                    self.snapshots_with_opportunity += 1
 
         return self.get_summary()
+
+    @staticmethod
+    def _is_opportunity(levels: List[BookLevel], num_outcomes: int, config: BacktestConfig, basket: str) -> bool:
+        sim = simulate_execution(levels=levels, num_outcomes=num_outcomes, config=config,
+                                 capital_cap=None, basket=basket)
+        return bool(sim["executed"] and sim["net_pnl"] > 1e-4)
 
     def _available_levels(
         self, basket: str, levels: List[BookLevel], tickers: List[str]
@@ -1036,11 +1071,7 @@ class ReplayHarness:
         """Calculates aggregated performance and risk metrics over the replay session."""
         total_pnl = sum(t.net_pnl for t in self.trade_log)
         total_capital = sum(t.capital_deployed for t in self.trade_log)
-        avg_aroc = (
-            sum(t.aroc for t in self.trade_log) / len(self.trade_log)
-            if self.trade_log
-            else 0.0
-        )
+        session_return = total_pnl / total_capital if total_capital > 0 else 0.0
         avg_survival = (
             sum(t.survival_prob for t in self.trade_log) / len(self.trade_log)
             if self.trade_log
@@ -1090,11 +1121,13 @@ class ReplayHarness:
             "fee_notes": sorted(self.fee_notes),
             "fee_multipliers_used": sorted(self.fee_multipliers_used),
             "source_label": self.source_label,
-            "opportunities_detected": self.opportunities_detected,
+            "snapshots_with_opportunity": self.snapshots_with_opportunity,
+            "opportunity_snapshots": dict(self.opportunity_snapshots),
+            "opportunity_episodes": dict(self.episodes),
             "total_trades_executed": len(self.trade_log),
             "cumulative_pnl": round(total_pnl, 4),
             "total_capital_deployed": round(total_capital, 4),
-            "average_aroc": round(avg_aroc, 4),
+            "session_return": round(session_return, 6),
             "average_survival_prob": round(avg_survival, 4),
             "trade_records": [t.__dict__ for t in self.trade_log],
         }
@@ -1141,7 +1174,12 @@ class ReplayHarness:
             print(f"  Fee Assumptions:         {'; '.join(summary['fee_notes'])}")
         if summary["expiry_notes"]:
             print(f"  Expiry Assumptions:      {'; '.join(summary['expiry_notes'])}")
-        print(f"  Opportunities Detected:  {summary['opportunities_detected']}")
+        opp, eps = summary["opportunity_snapshots"], summary["opportunity_episodes"]
+        print(
+            f"  Opportunity Snapshots:   {summary['snapshots_with_opportunity']} "
+            f"(YES {opp['yes']}, NO {opp['no']}; full displayed book, ignoring used depth and cap)"
+        )
+        print(f"  Opportunity Episodes:    YES {eps['yes']}, NO {eps['no']}")
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")
         print(f"  Total Capital Deployed:  ${summary['total_capital_deployed']:,.2f}")
@@ -1164,11 +1202,14 @@ class ReplayHarness:
                     f"    {title} {'+' if e['best'] >= 0 else '-'}${abs(e['best']):.4f} at {e['best_iso_time']}; "
                     f"positive in {e['positive_snapshots']} of {e['snapshots_with_edge']} snapshots"
                 )
-        print(f"  Average Realized AROC:   {summary['average_aroc']:.2f}x (Annualized)")
+        print(
+            f"  Session Return:          {summary['session_return'] * 100:.2f}% "
+            "(total profit / total capital deployed; not annualised)"
+        )
         print("-" * 76)
 
         if self.trade_log:
-            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'AROC':>8} | Basket")
+            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'Return':>8} | Basket")
             print("  " + "-" * 84)
             for t in self.trade_log[:10]:
                 print(
@@ -1176,7 +1217,7 @@ class ReplayHarness:
                     f"${t.capital_deployed:>9.2f} | "
                     f"${t.guaranteed_payout:>9.2f} | "
                     f"${t.net_pnl:>9.2f} | "
-                    f"{t.aroc:>7.2f}x | "
+                    f"{t.net_return * 100:>7.2f}% | "
                     + ("NO" if t.basket == NO_BASKET else f"YES {t.coverage_status}")
                 )
             if len(self.trade_log) > 10:

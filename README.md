@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-139%2F139%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-144%2F144%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay. It also evaluates the **NO basket**: buying NO on two or more outcomes of a mutually exclusive event, which needs only "at most one YES", not exhaustiveness.
 
@@ -211,7 +211,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (139 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (144 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -253,7 +253,8 @@ python3 main.py --mode replay
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Expiry Assumptions:      days to expiry: assumed 1
-  Opportunities Detected:  2
+  Opportunity Snapshots:   8 (YES 8, NO 0; full displayed book, ignoring used depth and cap)
+  Opportunity Episodes:    YES 2, NO 0
   Trades Executed:         2
   Execution Fill Rate:     68.04% (Avg Latency Survival)
   Total Capital Deployed:  $212.80
@@ -265,12 +266,12 @@ python3 main.py --mode replay
     YES verified: +$0.0480 at 2024-10-30 15:05:00; positive in 8 of 25 snapshots
     YES assumed:  n/a (no snapshot qualified)
     NO basket:    -$0.1416 at 2024-10-30 15:00:00; positive in 0 of 25 snapshots
-  Average Realized AROC:   10.70x (Annualized)
+  Session Return:          3.11% (total profit / total capital deployed; not annualised)
 ----------------------------------------------------------------------------
-  Timestamp            |   Deployed |     Payout |    Net PnL |     AROC | Basket
+  Timestamp            |   Deployed |     Payout |    Net PnL |   Return | Basket
   ------------------------------------------------------------------------------------
-  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
-  2024-10-30 15:15:00  | $    90.29 | $    91.85 | $     1.56 |    6.32x | YES verified
+  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |    4.13% | YES verified
+  2024-10-30 15:15:00  | $    90.29 | $    91.85 | $     1.56 |    1.73% | YES verified
 ============================================================================
 ```
 
@@ -298,6 +299,8 @@ Replay evaluates both baskets on every usable snapshot: the YES basket where cov
 **Time to close.** Each snapshot's `days_to_expiry`, used by the hurdle, is (latest `expected_expiration_time`, else `close_time`, among its markets − snapshot timestamp) / 86400. `expected_expiration_time` is preferred because capital is locked until settlement, not just until trading closes; recordings made before it was saved fall back to `close_time`. If no market has either (as in the synthetic fixture), the config value is used and the report says `days to expiry: assumed X`. Snapshots at or after close are skipped and counted.
 
 **Session accounting.** Replay never buys the same liquidity twice. It tracks used depth per (market ticker, basket, price): before each solve, `used = min(used, displayed)`, a level that is no longer displayed resets to 0, and only `displayed - used` is offered. So an unchanged book offers nothing new, and only quantity added since the last trade is available. After a trade, the contracts taken divided by the effective fill factor are marked used: the haircut treats the rest of that depth as lost to competitors. A snapshot skipped for a basket leaves its state alone. The capital cap (`$500` in `--mode replay`) is one limit for the whole session, shared by both baskets, YES first, then NO. Capital stays locked until the replay ends, so each solve gets `max(0, cap - deployed so far)`; order rounding can exceed it by at most $0.01 per outcome.
+
+**Reporting.** The report separates three counts. *Opportunity snapshots* are snapshots where a basket solves profitably on the full displayed book, with the haircut, ignoring used depth and the session cap. *Episodes* are runs of consecutive snapshots with an opportunity, counted per basket; a snapshot skipped for that basket (incomplete, unsupported fee type, refused coverage) doesn't end one. *Trades* are what the session actually bought. On the synthetic fixture: 8 opportunity snapshots, 2 episodes, 2 trades. Each trade shows its net return (profit / capital deployed), and the summary shows the session return (total profit / total capital deployed). Replay results are not annualised; the AROC hurdle and the benchmark's AROC table are unchanged.
 
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
@@ -334,7 +337,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 139 unit tests verify:
+All 144 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
@@ -345,7 +348,7 @@ All 139 unit tests verify:
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
 * Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
-* Replay accounting: an unchanged book, quantity added, quantity reduced and a level that disappears and returns; haircut depth used up; YES and NO depth tracked apart; a skipped snapshot leaving state alone; YES and NO sharing one session cap; repeated `run()` calls giving identical results.
+* Replay accounting: an unchanged book, quantity added, quantity reduced and a level that disappears and returns; haircut depth used up; YES and NO depth tracked apart; a skipped snapshot leaving state alone; YES and NO sharing one session cap; repeated `run()` calls giving identical results; opportunity snapshots, episodes (per basket, not ended by an incomplete snapshot) and trades counted separately; net and session returns.
 * Time to close: `close_time` present, missing (config value assumed) and passed (skipped); `expected_expiration_time` preferred; a long horizon failing the hurdle; the same in the live scanner.
 * NO basket: the four hand-worked targets (full depth; a thin outcome limiting the sets; an outcome with no bids; no trade), order rounding rejecting a thin edge, a brute-force check of the payout against every result including none resolving YES, gating (`mutually_exclusive` false or missing, overlap refused, unverified and gap allowed for NO but refused for YES), YES and NO on one snapshot reported separately, top-of-book edges, the depth haircut, and `--limit`.
 * Coverage: full tilings, `assumed` for a history-basis step (gaps and overlaps still reported as such), a missing or unknown basis, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status and reports verified and assumed snapshots, trades and P&L separately; the live scanner labels assumed results CONDITIONAL; the live scanner refuses unverified events for the YES basket (a 7-candidate event shows no YES profit) and skips events with a failed book fetch.

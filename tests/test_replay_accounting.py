@@ -7,6 +7,8 @@ a two-outcome event that tiles the line (verified), so every YES trade is worked
     YES ask 0.40 (from a NO bid at 0.60): 0.40 + 0.07 * 0.40 * 0.60 = 0.4168 per contract
     C contracts on each outcome: cost 2 * ceil_cent(0.4168 * C), payout C
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -175,6 +177,79 @@ class TestSessionCapital(ReplayCase):
         second = h.run()
         self.assertEqual(first, second)
         self.assertEqual(len(first["trade_records"]), 2)
+
+
+class TestReporting(ReplayCase):
+    def test_opportunity_snapshots_episodes_and_trades_are_separate(self):
+        """
+        The same profitable book on snapshots 1-3 (one episode, one trade: depth is used),
+        a book with no edge on 4 (YES asks 0.55: 1.10 + fees > 1), then the profitable
+        book again on 5-6 (a second episode; the level returned after 4 dropped it, so
+        one more trade).
+        """
+        flat = book(no_bids=[(0.45, 100)])   # YES ask 0.55
+        s = self.harness([
+            snapshot(1, YES_100, YES_100), snapshot(2, YES_100, YES_100), snapshot(3, YES_100, YES_100),
+            snapshot(4, flat, flat),
+            snapshot(5, YES_100, YES_100), snapshot(6, YES_100, YES_100),
+        ]).run()
+        self.assertEqual(s["snapshots_with_opportunity"], 5)
+        self.assertEqual(s["opportunity_snapshots"], {"yes": 5, "no": 0})
+        self.assertEqual(s["opportunity_episodes"], {"yes": 2, "no": 0})
+        self.assertEqual([t[0] for t in self.trades(s)], [1, 5])
+
+    def test_incomplete_snapshot_does_not_end_an_episode(self):
+        s = self.harness([
+            snapshot(1, YES_100, YES_100),
+            snapshot(2, book(), book(), complete=False),     # skipped
+            snapshot(3, YES_100, YES_100),
+            snapshot(4, YES_100, YES_100, mutually_exclusive=None),  # skipped for both baskets
+            snapshot(5, YES_100, YES_100),
+        ]).run()
+        self.assertEqual(s["opportunity_episodes"], {"yes": 1, "no": 0})
+        self.assertEqual(s["snapshots_with_opportunity"], 3)
+        self.assertEqual(len(s["trade_records"]), 1)
+
+    def test_episodes_counted_per_basket(self):
+        """
+        Snapshot 1: YES and NO both profitable. Snapshot 2: only NO (no YES asks), so the YES
+        basket is evaluated without an opportunity and its episode ends. Snapshot 3: both again.
+        YES: episodes {1}, {3} -> 2. NO: {1, 2, 3} -> 1.
+        """
+        both_a = book(no_bids=[(0.60, 100)], yes_bids=[(0.60, 100)])
+        both_b = book(no_bids=[(0.60, 100)], yes_bids=[(0.55, 100)])
+        no_a, no_b = book(yes_bids=[(0.60, 100)]), book(yes_bids=[(0.55, 100)])
+        s = self.harness([snapshot(1, both_a, both_b), snapshot(2, no_a, no_b), snapshot(3, both_a, both_b)]).run()
+        self.assertEqual(s["opportunity_episodes"], {"yes": 2, "no": 1})
+        self.assertEqual(s["opportunity_snapshots"], {"yes": 2, "no": 3})
+        self.assertEqual(s["snapshots_with_opportunity"], 3)
+
+    def test_opportunity_ignores_the_cap(self):
+        # Cap 0: nothing can be bought, but the full book is still an opportunity.
+        s = self.harness([snapshot(1, YES_100, YES_100)], cap=0.0).run()
+        self.assertEqual(s["snapshots_with_opportunity"], 1)
+        self.assertEqual(s["trade_records"], [])
+
+    def test_net_and_session_return(self):
+        """
+        Trade 1: 16.64 / 83.36 = 19.9616%. Trade 2 (50 added): 8.32 / 41.68 = 19.9616%.
+        Session: 24.96 / 125.04 = 19.9616%. Not annualised.
+        """
+        more = book(no_bids=[(0.60, 150)])
+        h = self.harness([snapshot(1, YES_100, YES_100), snapshot(2, more, more)])
+        s = h.run()
+        self.assertEqual([round(t["net_return"], 6) for t in s["trade_records"]], [0.199616, 0.199616])
+        self.assertAlmostEqual(s["session_return"], 24.96 / 125.04, places=6)
+        self.assertNotIn("average_aroc", s)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            h.print_report()
+        text = out.getvalue()
+        self.assertIn("Session Return:          19.96% (total profit / total capital deployed; not annualised)", text)
+        self.assertIn("|   19.96% | YES verified", text)
+        self.assertIn("Opportunity Snapshots:   2 (YES 2, NO 0", text)
+        self.assertIn("Opportunity Episodes:    YES 1, NO 0", text)
+        self.assertNotIn("AROC", text)
 
 
 if __name__ == "__main__":
