@@ -13,8 +13,8 @@ import time
 from typing import Optional
 
 from book import OrderBook, ContractType, Side
-from solver import solve_combinatorial_arbitrage
-from backtest import BacktestConfig, simulate_execution, generate_capacity_curve
+from solver import solve_combinatorial_arbitrage, solve_no_basket
+from backtest import BacktestConfig, simulate_execution, generate_capacity_curve, top_of_book_edge
 from feed import (
     KalshiPublicClient,
     ReplayHarness,
@@ -23,6 +23,8 @@ from feed import (
     record_event_snapshots,
     fetch_fee_settings,
     _fetch_with_retry,
+    NO_BASKET_LABEL,
+    no_basket_allowed,
 )
 from coverage import check_coverage, load_allowlist, step_entry_for_series
 from fees import effective_fee_settings, is_supported_fee_type
@@ -176,6 +178,11 @@ def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
     harness.print_report()
 
 
+def _money(x: float) -> str:
+    """Signed dollars, e.g. +$0.0480 or -$0.3503."""
+    return f"{'+' if x >= 0 else '-'}${abs(x):.4f}"
+
+
 def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None) -> None:
     """Scans active mutually exclusive events directly from Kalshi's public API."""
     print("=" * 76)
@@ -224,15 +231,21 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             assumption=step_entry.assumption if step_entry else "",
         )
         print(f"    [Coverage]: {coverage.status} - {coverage.reason}")
-        if not coverage.solvable:
+        yes_ok = coverage.solvable
+        no_ok, refusal = no_basket_allowed(e.get("mutually_exclusive"), coverage.status)
+        if not yes_ok:
             print("    YES basket not evaluated: outcomes not proven to cover every result (no profit shown).")
-            print("-" * 76)
-            continue
-        if coverage.assumed:
+        elif coverage.assumed:
             # Assumed events may be solved, but no result is an arbitrage or risk-free.
             print(f"    {coverage.conditional_label}")
+        if not no_ok:
+            why = "coverage found an overlap" if refusal == "overlap" else "mutually_exclusive is not true"
+            print(f"    NO basket not evaluated: {why}.")
+        if not (yes_ok or no_ok):
+            print("-" * 76)
+            continue
 
-        # Build canonical book; any failed book fetch skips the event.
+        # Build the book (YES asks and NO asks); any failed book fetch skips the event.
         book = OrderBook(num_outcomes=len(markets))
         failed = None
         for outcome_idx, m in enumerate(markets):
@@ -248,41 +261,53 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             print("-" * 76)
             continue
 
-        canonical_asks = book.get_canonical_asks()
-        if not canonical_asks:
-            print("    [Depth]: No resting liquidity found in book.")
-            print("-" * 76)
-            continue
+        solve_kwargs = dict(
+            num_outcomes=len(markets), fee_multiplier=fee_multiplier, fee_type=fee_type, days_to_expiry=7.0
+        )
 
-        # Check outcomes present
-        outcomes_covered = len({lvl.outcome_idx for lvl in canonical_asks})
-        print(f"    [Depth]: {len(canonical_asks)} price levels across {outcomes_covered}/{len(markets)} outcomes.")
-
-        if outcomes_covered == len(markets):
-            res = solve_combinatorial_arbitrage(
-                num_outcomes=len(markets),
-                levels=canonical_asks,
-                fee_multiplier=fee_multiplier,
-                fee_type=fee_type,
-                days_to_expiry=7.0,
-            )
-            if res["arbitrage_found"] and coverage.assumed:
-                print(f"    *** {coverage.conditional_label} ***")
-                print(
-                    f"    Basket Payout (if the assumption holds): ${res['guaranteed_payout']:,.2f} | "
-                    f"Cost: ${res['total_cost']:,.2f} | Conditional Net: ${res['net_profit']:,.2f}"
-                )
-            elif res["arbitrage_found"]:
-                print(f"    *** LIVE ARBITRAGE FOUND! ***")
-                print(f"    Gross Payout: ${res['guaranteed_payout']:,.2f} | Cost: ${res['total_cost']:,.2f} | Net Profit: ${res['net_profit']:,.2f}")
+        if yes_ok:
+            canonical_asks = book.get_canonical_asks()
+            outcomes_covered = len({lvl.outcome_idx for lvl in canonical_asks})
+            print(f"    [YES Depth]: {len(canonical_asks)} ask levels across {outcomes_covered}/{len(markets)} outcomes.")
+            if not canonical_asks:
+                print("    [YES]: No resting liquidity found in book.")
+            elif outcomes_covered == len(markets):
+                res = solve_combinatorial_arbitrage(levels=canonical_asks, **solve_kwargs)
+                if res["arbitrage_found"] and coverage.assumed:
+                    print(f"    *** {coverage.conditional_label} ***")
+                    print(
+                        f"    Basket Payout (if the assumption holds): ${res['guaranteed_payout']:,.2f} | "
+                        f"Cost: ${res['total_cost']:,.2f} | Conditional Net: ${res['net_profit']:,.2f}"
+                    )
+                elif res["arbitrage_found"]:
+                    print(f"    *** LIVE ARBITRAGE FOUND! ***")
+                    print(f"    Gross Payout: ${res['guaranteed_payout']:,.2f} | Cost: ${res['total_cost']:,.2f} | Net Profit: ${res['net_profit']:,.2f}")
+                else:
+                    top_sum = sum(
+                        min(lvl.price for lvl in canonical_asks if lvl.outcome_idx == m)
+                        for m in range(len(markets))
+                    )
+                    edge = top_of_book_edge("yes", canonical_asks, len(markets), fee_multiplier)
+                    print(f"    Top-of-Book Implied Sum: ${top_sum:.4f}; edge after fees {_money(edge)} (No discount currently)")
             else:
-                top_sum = sum(
-                    min(lvl.price for lvl in canonical_asks if lvl.outcome_idx == m)
-                    for m in range(len(markets))
+                print("    [YES]: Some outcomes have no resting asks; basket unavailable.")
+
+        if no_ok:
+            no_asks = book.get_no_asks()
+            no_outcomes = len({lvl.outcome_idx for lvl in no_asks})
+            print(f"    [NO Depth]: {len(no_asks)} NO ask levels (from YES bids) across {no_outcomes}/{len(markets)} outcomes.")
+            res = solve_no_basket(levels=no_asks, **solve_kwargs)
+            edge = top_of_book_edge("no", no_asks, len(markets), fee_multiplier)
+            if res["arbitrage_found"]:
+                print(f"    *** {NO_BASKET_LABEL} ***")
+                print(
+                    f"    NO Basket Payout (if at most one YES): ${res['guaranteed_payout']:,.2f} | "
+                    f"Cost: ${res['total_cost']:,.2f} | Net: ${res['net_profit']:,.2f}"
                 )
-                print(f"    Top-of-Book Implied Sum: ${top_sum:.4f} (No discount currently)")
-        else:
-            print("    [Info]: Some outcomes have no resting asks; basket unavailable.")
+            elif edge is None:
+                print("    [NO]: fewer than two outcomes have YES bids above their fee; basket unavailable.")
+            else:
+                print(f"    [NO]: top-of-book edge after fees {_money(edge)} (no trade)")
         print("-" * 76)
 
 
@@ -301,6 +326,10 @@ def main() -> None:
         type=str,
         default="data/synthetic_replay_sp500.jsonl",
         help="Path to replay dataset file (for --mode replay)",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=5,
+        help="Events to scan (for --mode live, default 5)",
     )
     parser.add_argument("--event", type=str, help="Event ticker to record (for --mode record)")
     parser.add_argument(
@@ -335,7 +364,7 @@ def main() -> None:
     if args.mode == "replay":
         run_replay(args.dataset)
     elif args.mode == "live":
-        run_live_scanner()
+        run_live_scanner(limit=args.limit)
     elif args.mode == "benchmark":
         run_benchmark()
 

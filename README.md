@@ -2,9 +2,9 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-95%2F95%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-115%2F115%20passing-brightgreen.svg)]()
 
-A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
+A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay. It also evaluates the **NO basket**: buying NO on two or more outcomes of a mutually exclusive event, which needs only "at most one YES", not exhaustiveness.
 
 Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and Arrow-Debreu state price recovery, and an **execution realism simulator** modeling latency decay ($0.5^{\Delta t / t_{1/2}}$), queue priority haircuts, and diminishing marginal AROC across book depth.
 
@@ -99,6 +99,20 @@ where $P$ is the canonical YES price and $M$ is the series fee multiplier (or an
 $$\text{fill fee} = \lceil M \cdot 0.07 \cdot C \cdot P (1-P) \rceil_{\$0.000001}, \qquad \text{order outlay} = \Big\lceil \textstyle\sum (C \cdot P + \text{fill fee}) \Big\rceil_{\text{balance precision}}$$
 Total cost is the sum of order outlays (balance precision $0.01 for non-direct members, $0.0001 for direct members). This approximates Kalshi's per-fill rounding with per-order rebates. Profit and the hurdle are rechecked after rounding, and a trade that no longer clears either is rejected; cost may exceed the budget by at most one balance-precision step per outcome. Implemented in `fees.py`.
 
+### The NO basket
+
+A NO contract on outcome $m$ pays $1 unless $m$ resolves YES. Buy $N_m \ge 0$ NO contracts on each outcome and let $T = \sum_m N_m$. Because the event is mutually exclusive, at most one outcome resolves YES, so the basket pays
+
+$$\text{payout} = \begin{cases} T - N_s & \text{if outcome } s \text{ resolves YES} \\ T & \text{if none does} \end{cases} \qquad \Longrightarrow \qquad \text{guaranteed payout} = T - \max_m N_m$$
+
+Buying one NO on each of $k \ge 2$ outcomes costs $\sum (1 - b_m + \text{fee})$, where $b_m$ is the resting YES bid the NO ask comes from, and pays at least $k - 1$. Outcomes without bids just hold $N_m = 0$.
+
+**Why it doesn't need coverage.** The YES basket pays only if *some* outcome resolves YES, which is what exhaustiveness guarantees. The NO basket's worst case is the opposite: exactly one outcome resolving YES. If none does, it pays more ($T$), so a gap in the brackets can only help it. What it does need is *at most one* YES: `mutually_exclusive` must be true, and the coverage check must not have found an **overlap** (two markets covering the same value could both resolve YES). So the NO basket is evaluated for `verified`, `assumed`, `gap` and `unverified` events, and refused when `mutually_exclusive` is false or missing or coverage is `overlap`. Results are labelled `NO basket: relies on at most one YES`.
+
+**Caveats.**
+- **Capital is counted in full.** The model counts the whole cost of every NO contract as capital deployed. Kalshi's optional collateral return can release collateral on mutually exclusive positions and lower it, but it is off by default for new users and isn't modelled.
+- **Exceptional settlement can break the payout.** If markets settle outside the normal path, for example all at a last fair price set by Kalshi when no data is available, the basket may not pay $T - \max_m N_m$.
+
 ### 2. Convex Optimization Formulation (Linear Program)
 When order books have multi-tiered depth and non-uniform volume, the optimal contract allocations are solved via an epigraph LP.
 
@@ -119,6 +133,10 @@ $$\min_{z} \quad \sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k - t \quad \iff \qu
    $$\sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k \le \text{Capital Cap}$$
 4. **Volume Bounds:**
    $$0 \le x_k \le q_k, \quad t \ge 0$$
+
+**NO basket.** The same LP, with $x_k$ allocating NO asks (from YES bids at $1 - b$) and the payout floors replaced by one per outcome resolving YES plus one for none:
+$$t \le T - N_s \quad \forall s \in \{0, \dots, M-1\}, \qquad t \le T, \qquad \text{where } N_m = \sum_{k \in \text{outcome } m} x_k,\; T = \sum_m N_m$$
+The hurdle, budget and volume constraints, the fee, the per-outcome order rounding and the post-rounding checks are shared (`solver.py`); after rounding the payout is recomputed as $T - \max_m N_m$. Its first $M + 1$ duals are the state prices of "outcome $s$ resolves YES" and "none does".
 
 ### 3. Arrow-Debreu State Prices
 The dual variables (shadow prices) of the $M$ payout constraints, $\lambda_0, \dots, \lambda_{M-1}$, satisfy:
@@ -160,6 +178,7 @@ kalshi/
 │   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests
 │   ├── test_fees.py    # Fee formula, rounding, fee types and event overrides
 │   ├── test_coverage.py# Coverage statuses, allowlist, replay and live gating
+│   ├── test_no_basket.py# NO-basket solver targets, payout brute force, gating and edges
 │   └── test_recorder.py# Recorder (mocked client) and replay heading tests
 ├── requirements.txt    # Project dependencies
 └── README.md
@@ -192,7 +211,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (95 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (115 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -227,31 +246,38 @@ python3 main.py --mode replay
   Malformed Lines Skipped: 0
   Incomplete Skipped:      0
   Unsupported Fee Type:    0 skipped
-  Coverage Skipped:        gap 0, overlap 0, unverified 0
-  Solved Snapshots:        verified 25, assumed 0
+  YES Coverage Skipped:    gap 0, overlap 0, unverified 0 (YES-basket eligibility only)
+  YES Solved Snapshots:    verified 25, assumed 0
+  NO Basket Snapshots:     evaluated 25; refused: overlap 0, not mutually exclusive 0
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Opportunities Detected:  8
   Trades Executed:         8
   Execution Fill Rate:     68.04% (Avg Latency Survival)
   Total Capital Deployed:  $851.20
-  Verified: 8 trades, $851.20 deployed, net PnL $26.51
-  Assumed:  0 trades, $0.00 deployed, net PnL $0.00
+  YES verified: 8 trades, $851.20 deployed, net PnL $26.51
+  YES assumed:  0 trades, $0.00 deployed, net PnL $0.00
+  NO basket:    0 trades, $0.00 deployed, net PnL $0.00
+    (NO basket: relies on at most one YES)
+  Best Top-of-Book Edge (per $1 set, after unrounded fees):
+    YES verified: +$0.0480 at 2024-10-30 15:05:00; positive in 8 of 25 snapshots
+    YES assumed:  n/a (no snapshot qualified)
+    NO basket:    -$0.1416 at 2024-10-30 15:00:00; positive in 0 of 25 snapshots
   Average Realized AROC:   10.70x (Annualized)
 ----------------------------------------------------------------------------
-  Timestamp            |   Deployed |     Payout |    Net PnL |     AROC | Coverage
-  -------------------------------------------------------------------------------
-  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
-  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
-  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
+  Timestamp            |   Deployed |     Payout |    Net PnL |     AROC | Basket
+  ------------------------------------------------------------------------------------
+  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
+  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
+  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
   ...
 ============================================================================
 ```
 
 #### B. Run Live Kalshi Scanner
-Pulls live mutually exclusive events directly from Kalshi's public exchange API, prints each event's coverage status and reason, and evaluates the YES basket only for `verified` and `assumed` events. Assumed results are labelled `CONDITIONAL: whole-degree settlement assumed from history`; it never prints a profit for the other statuses. If any book fetch fails (after 2 retries), it prints the failure and skips the event:
+Pulls live mutually exclusive events directly from Kalshi's public exchange API, prints each event's coverage status and reason, and evaluates the YES basket only for `verified` and `assumed` events. Assumed results are labelled `CONDITIONAL: whole-degree settlement assumed from history`; it never prints a YES profit for the other statuses. It also evaluates the NO basket wherever it is allowed (mutually exclusive, no overlap), labelling any result `NO basket: relies on at most one YES`, and prints each basket's top-of-book edge after fees. If any book fetch fails (after 2 retries), it prints the failure and skips the event. `--limit` sets how many events to scan (default 5):
 ```bash
-python3 main.py --mode live
+python3 main.py --mode live --limit 50
 # or: make live
 ```
 
@@ -265,7 +291,9 @@ The books in a snapshot are fetched one after another, not atomically; each mark
 ```bash
 python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-23.jsonl
 ```
-Each snapshot also saves `strike_step` and `strike_step_basis` (from the step table; null if unknown) and each market's Kalshi `status`. In replay, a saved step and basis are used as saved; a saved step with no basis takes the table's basis if the table's step for that series matches, and is otherwise `unverified`; with no saved step, the table supplies both. Snapshots skipped for gap, overlap or unverified are counted per status. `KXHIGHNY` recordings replay as `assumed`.
+Each snapshot also saves `strike_step` and `strike_step_basis` (from the step table; null if unknown) and each market's Kalshi `status`. In replay, a saved step and basis are used as saved; a saved step with no basis takes the table's basis if the table's step for that series matches, and is otherwise `unverified`; with no saved step, the table supplies both. Snapshots skipped for gap, overlap or unverified are counted per status; these counters describe YES-basket eligibility only. `KXHIGHNY` recordings replay as `assumed`.
+
+Replay evaluates both baskets on every usable snapshot: the YES basket where coverage is verified or assumed, and the NO basket where `mutually_exclusive` is true and coverage is not `overlap`. The two take different liquidity (YES asks come from NO bids, NO asks from YES bids), so both can trade on one snapshot, each against the full capital cap. Trades record their basket, and the report shows YES-verified, YES-assumed and NO trades and P&L separately, plus each set's best top-of-book edge per $1 set after unrounded fees, its timestamp, and the number of snapshots where it was positive. The YES edge is $1 - \sum (\text{ask} + \text{fee})$, defined only when every outcome has an ask. The NO edge is $\sum (b - \text{fee}) - 1$ over outcomes whose best YES bid $b$ exceeds its fee, defined only when at least two do.
 
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
@@ -302,7 +330,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 95 unit tests verify:
+All 115 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
@@ -313,7 +341,8 @@ All 95 unit tests verify:
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
 * Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
-* Coverage: full tilings, `assumed` for a history-basis step (gaps and overlaps still reported as such), a missing or unknown basis, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status and reports verified and assumed snapshots, trades and P&L separately; the live scanner labels assumed results CONDITIONAL; the live scanner refuses unverified events (a 7-candidate event shows no profit) and skips events with a failed book fetch.
+* NO basket: the four hand-worked targets (full depth; a thin outcome limiting the sets; an outcome with no bids; no trade), order rounding rejecting a thin edge, a brute-force check of the payout against every result including none resolving YES, gating (`mutually_exclusive` false or missing, overlap refused, unverified and gap allowed for NO but refused for YES), YES and NO on one snapshot reported separately, top-of-book edges, the depth haircut, and `--limit`.
+* Coverage: full tilings, `assumed` for a history-basis step (gaps and overlaps still reported as such), a missing or unknown basis, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status and reports verified and assumed snapshots, trades and P&L separately; the live scanner labels assumed results CONDITIONAL; the live scanner refuses unverified events for the YES basket (a 7-candidate event shows no YES profit) and skips events with a failed book fetch.
 
 ---
 

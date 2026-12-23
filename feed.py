@@ -13,8 +13,8 @@ import urllib.request
 import urllib.error
 
 from book import OrderBook
-from solver import solve_combinatorial_arbitrage
-from backtest import BacktestConfig, simulate_execution
+from solver import NO_BASKET, YES_BASKET, solve_combinatorial_arbitrage
+from backtest import BacktestConfig, simulate_execution, top_of_book_edge
 from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
 from coverage import (
     SOLVABLE_STATUSES,
@@ -654,7 +654,37 @@ class ReplayTradeRecord:
     aroc: float
     survival_prob: float
     state_prices: List[float]
-    coverage_status: str = "verified"
+    coverage_status: str = "verified"   # the snapshot's coverage status
+    basket: str = "yes"                 # "yes" or "no"
+
+
+# Trade/edge sets reported separately by the replay.
+YES_VERIFIED_SET = "yes_verified"
+YES_ASSUMED_SET = "yes_assumed"
+NO_SET = "no"
+BASKET_SETS = (YES_VERIFIED_SET, YES_ASSUMED_SET, NO_SET)
+NO_BASKET_LABEL = "NO basket: relies on at most one YES"
+
+
+def basket_set(basket: str, coverage_status: str) -> str:
+    """The reporting set of a trade or edge: YES-verified, YES-assumed or NO."""
+    if basket == NO_BASKET:
+        return NO_SET
+    return YES_ASSUMED_SET if coverage_status == "assumed" else YES_VERIFIED_SET
+
+
+def no_basket_allowed(mutually_exclusive: Any, coverage_status: str) -> Tuple[bool, Optional[str]]:
+    """
+    The NO basket needs only "at most one YES": mutually_exclusive must be true, and the
+    coverage check must not have found an overlap (two markets covering one value could
+    both resolve YES). Verified, assumed, gap and unverified events are all allowed.
+    Returns (allowed, refusal reason key).
+    """
+    if mutually_exclusive is not True:
+        return False, "not_mutually_exclusive"
+    if coverage_status == "overlap":
+        return False, "overlap"
+    return True, None
 
 
 class ReplayHarness:
@@ -682,6 +712,9 @@ class ReplayHarness:
         self.coverage_reasons: Dict[str, str] = {}
         self.coverage_solved: Dict[str, int] = {s: 0 for s in SOLVABLE_STATUSES}
         self.assumptions: Set[str] = set()
+        self.no_evaluated: int = 0
+        self.no_refused: Dict[str, int] = {"overlap": 0, "not_mutually_exclusive": 0}
+        self.edges: Dict[str, Dict[str, Any]] = {}
         self.opportunities_detected: int = 0
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
@@ -695,8 +728,16 @@ class ReplayHarness:
         brackets tile every result: "verified" (step basis rules, or allowlisted) or
         "assumed" (step basis history). The step and basis come from
         coverage.resolve_snapshot_step. Verified and assumed snapshots, trades and P&L
-        are reported separately; snapshots with any other status are skipped and
-        counted per status.
+        are reported separately; snapshots with any other status are skipped for the
+        YES basket and counted per status (these counters describe YES-basket
+        eligibility only).
+
+        The NO basket is evaluated on every usable snapshot where mutually_exclusive is
+        true and coverage is not "overlap" (see no_basket_allowed), whatever its YES
+        coverage. Both baskets can trade on the same snapshot: they take different
+        liquidity (YES asks come from NO bids, NO asks from YES bids), and each gets the
+        full capital_cap. Trades are reported as YES-verified, YES-assumed and NO, and so
+        is each set's best top-of-book edge (backtest.top_of_book_edge).
 
         Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
@@ -712,6 +753,13 @@ class ReplayHarness:
         self.coverage_reasons = {}
         self.coverage_solved = {s: 0 for s in SOLVABLE_STATUSES}
         self.assumptions = set()
+        self.no_evaluated = 0
+        self.no_refused = {"overlap": 0, "not_mutually_exclusive": 0}
+        self.edges = {
+            name: {"best": None, "best_timestamp": None, "best_iso_time": None,
+                   "positive_snapshots": 0, "snapshots_with_edge": 0}
+            for name in BASKET_SETS
+        }
         self.opportunities_detected = 0
         self.sources = set()
         allowlist = load_allowlist()
@@ -750,7 +798,7 @@ class ReplayHarness:
                     self.config, fee_type=fee_type, fee_multiplier=fee_multiplier
                 )
 
-                # Only a basket that provably covers every result is an arbitrage.
+                # YES basket: only a basket that provably covers every result.
                 step, basis, assumption = resolve_snapshot_step(snapshot)
                 coverage = check_coverage(
                     snapshot.get("event_ticker"),
@@ -761,14 +809,25 @@ class ReplayHarness:
                     step_basis=basis,
                     assumption=assumption,
                 )
-                if not coverage.solvable:
+                yes_ok = coverage.solvable
+                if yes_ok:
+                    self.coverage_solved[coverage.status] += 1
+                    if coverage.assumed:
+                        self.coverage_reasons.setdefault(coverage.status, coverage.reason)
+                        self.assumptions.add(coverage.conditional_label)
+                else:
                     self.coverage_skipped[coverage.status] += 1
                     self.coverage_reasons.setdefault(coverage.status, coverage.reason)
+
+                # NO basket: needs at most one YES, not coverage.
+                no_ok, refusal = no_basket_allowed(snapshot.get("mutually_exclusive"), coverage.status)
+                if no_ok:
+                    self.no_evaluated += 1
+                else:
+                    self.no_refused[refusal] += 1
+
+                if not (yes_ok or no_ok):
                     continue
-                self.coverage_solved[coverage.status] += 1
-                if coverage.assumed:
-                    self.coverage_reasons.setdefault(coverage.status, coverage.reason)
-                    self.assumptions.add(coverage.conditional_label)
                 ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
@@ -782,35 +841,60 @@ class ReplayHarness:
                     ob = m_data.get("orderbook", {})
                     parse_kalshi_orderbook(book, outcome_idx, ob)
 
-                canonical_asks = book.get_canonical_asks()
-                if not canonical_asks:
-                    continue
+                baskets = []
+                if yes_ok:
+                    baskets.append((YES_BASKET, book.get_canonical_asks()))
+                if no_ok:
+                    baskets.append((NO_BASKET, book.get_no_asks()))
 
-                # Run realistic simulated execution with latency and queue haircut
-                sim = simulate_execution(
-                    levels=canonical_asks,
-                    num_outcomes=num_outcomes,
-                    config=snapshot_config,
-                    capital_cap=self.capital_cap,
-                )
+                for basket, levels in baskets:
+                    set_name = basket_set(basket, coverage.status)
+                    self._record_edge(
+                        set_name,
+                        top_of_book_edge(basket, levels, num_outcomes, fee_multiplier),
+                        ts,
+                        iso_time,
+                    )
+                    if not levels:
+                        continue
 
-                if sim["executed"] and sim["net_pnl"] > 1e-4:
-                    self.opportunities_detected += 1
-                    self.trade_log.append(
-                        ReplayTradeRecord(
-                            timestamp=ts,
-                            iso_time=iso_time,
-                            net_pnl=sim["net_pnl"],
-                            capital_deployed=sim["capital_deployed"],
-                            guaranteed_payout=sim["guaranteed_payout"],
-                            aroc=sim["aroc"],
-                            survival_prob=sim["survival_prob"],
-                            state_prices=sim.get("state_prices", []),
-                            coverage_status=coverage.status,
-                        )
+                    # Run realistic simulated execution with latency and queue haircut
+                    sim = simulate_execution(
+                        levels=levels,
+                        num_outcomes=num_outcomes,
+                        config=snapshot_config,
+                        capital_cap=self.capital_cap,
+                        basket=basket,
                     )
 
+                    if sim["executed"] and sim["net_pnl"] > 1e-4:
+                        self.opportunities_detected += 1
+                        self.trade_log.append(
+                            ReplayTradeRecord(
+                                timestamp=ts,
+                                iso_time=iso_time,
+                                net_pnl=sim["net_pnl"],
+                                capital_deployed=sim["capital_deployed"],
+                                guaranteed_payout=sim["guaranteed_payout"],
+                                aroc=sim["aroc"],
+                                survival_prob=sim["survival_prob"],
+                                state_prices=sim.get("state_prices", []),
+                                coverage_status=coverage.status,
+                                basket=basket,
+                            )
+                        )
+
         return self.get_summary()
+
+    def _record_edge(self, set_name: str, edge: Optional[float], ts: float, iso_time: str) -> None:
+        if edge is None:
+            return
+        rec = self.edges[set_name]
+        rec["snapshots_with_edge"] += 1
+        if edge > 0:
+            rec["positive_snapshots"] += 1
+        if rec["best"] is None or edge > rec["best"]:
+            rec["best"], rec["best_timestamp"], rec["best_iso_time"] = edge, ts, iso_time
 
     def get_summary(self) -> Dict[str, Any]:
         """Calculates aggregated performance and risk metrics over the replay session."""
@@ -827,15 +911,31 @@ class ReplayHarness:
             else 0.0
         )
 
-        by_coverage: Dict[str, Dict[str, Any]] = {}
-        for status in SOLVABLE_STATUSES:
-            trades = [t for t in self.trade_log if t.coverage_status == status]
-            by_coverage[status] = {
-                "snapshots": self.coverage_solved.get(status, 0),
+        def totals(trades: List[ReplayTradeRecord]) -> Dict[str, Any]:
+            return {
                 "trades": len(trades),
                 "net_pnl": round(sum(t.net_pnl for t in trades), 4),
                 "capital_deployed": round(sum(t.capital_deployed for t in trades), 4),
             }
+
+        # YES basket only, by coverage status.
+        by_coverage: Dict[str, Dict[str, Any]] = {}
+        for status in SOLVABLE_STATUSES:
+            trades = [t for t in self.trade_log if t.basket == YES_BASKET and t.coverage_status == status]
+            by_coverage[status] = {"snapshots": self.coverage_solved.get(status, 0), **totals(trades)}
+        by_set = {
+            name: totals([t for t in self.trade_log if basket_set(t.basket, t.coverage_status) == name])
+            for name in BASKET_SETS
+        }
+        no_basket = {
+            "snapshots": self.no_evaluated,
+            "refused": dict(self.no_refused),
+            **by_set[NO_SET],
+        }
+        edges = {
+            name: {**rec, "best": None if rec["best"] is None else round(rec["best"], 6)}
+            for name, rec in self.edges.items()
+        }
 
         return {
             "total_snapshots": self.total_snapshots_processed,
@@ -845,6 +945,9 @@ class ReplayHarness:
             "coverage_skipped": dict(self.coverage_skipped),
             "coverage_reasons": dict(self.coverage_reasons),
             "by_coverage": by_coverage,
+            "by_set": by_set,
+            "no_basket": no_basket,
+            "top_of_book_edges": edges,
             "assumptions": sorted(self.assumptions),
             "fee_notes": sorted(self.fee_notes),
             "fee_multipliers_used": sorted(self.fee_multipliers_used),
@@ -874,18 +977,25 @@ class ReplayHarness:
         print(f"  Malformed Lines Skipped: {summary['malformed_lines_skipped']}")
         print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
         print(f"  Unsupported Fee Type:    {summary['unsupported_fee_type_skipped']} skipped")
+        # Coverage counters describe YES-basket eligibility only.
         skipped = summary["coverage_skipped"]
         print(
-            "  Coverage Skipped:        "
+            "  YES Coverage Skipped:    "
             + ", ".join(f"{status} {skipped[status]}" for status in ("gap", "overlap", "unverified"))
+            + " (YES-basket eligibility only)"
         )
         by_cov = summary["by_coverage"]
         print(
-            "  Solved Snapshots:        "
+            "  YES Solved Snapshots:    "
             f"verified {by_cov['verified']['snapshots']}, assumed {by_cov['assumed']['snapshots']}"
         )
         for status, reason in sorted(summary["coverage_reasons"].items()):
             print(f"    first {status} reason: {reason}")
+        nb = summary["no_basket"]
+        print(
+            f"  NO Basket Snapshots:     evaluated {nb['snapshots']}; refused: overlap "
+            f"{nb['refused']['overlap']}, not mutually exclusive {nb['refused']['not_mutually_exclusive']}"
+        )
         multipliers = ", ".join(f"{m:g}" for m in summary["fee_multipliers_used"]) or "n/a"
         print(f"  Fee Multiplier(s) Used:  {multipliers}")
         if summary["fee_notes"]:
@@ -894,17 +1004,31 @@ class ReplayHarness:
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")
         print(f"  Total Capital Deployed:  ${summary['total_capital_deployed']:,.2f}")
-        v, a = by_cov["verified"], by_cov["assumed"]
-        print(f"  Verified: {v['trades']} trades, ${v['capital_deployed']:,.2f} deployed, net PnL ${v['net_pnl']:,.2f}")
-        print(f"  Assumed:  {a['trades']} trades, ${a['capital_deployed']:,.2f} deployed, net PnL ${a['net_pnl']:,.2f}")
-        for label in summary["assumptions"]:
-            print(f"    ({label}; not risk-free)")
+        by_set = summary["by_set"]
+        for name, title in (("yes_verified", "YES verified:"), ("yes_assumed", "YES assumed: "), ("no", "NO basket:   ")):
+            t = by_set[name]
+            print(f"  {title} {t['trades']} trades, ${t['capital_deployed']:,.2f} deployed, net PnL ${t['net_pnl']:,.2f}")
+            if name == "yes_assumed":
+                for label in summary["assumptions"]:
+                    print(f"    ({label}; not risk-free)")
+            if name == "no" and (t["trades"] or nb["snapshots"]):
+                print(f"    ({NO_BASKET_LABEL})")
+        print("  Best Top-of-Book Edge (per $1 set, after unrounded fees):")
+        for name, title in (("yes_verified", "YES verified:"), ("yes_assumed", "YES assumed: "), ("no", "NO basket:   ")):
+            e = summary["top_of_book_edges"][name]
+            if e["best"] is None:
+                print(f"    {title} n/a (no snapshot qualified)")
+            else:
+                print(
+                    f"    {title} {'+' if e['best'] >= 0 else '-'}${abs(e['best']):.4f} at {e['best_iso_time']}; "
+                    f"positive in {e['positive_snapshots']} of {e['snapshots_with_edge']} snapshots"
+                )
         print(f"  Average Realized AROC:   {summary['average_aroc']:.2f}x (Annualized)")
         print("-" * 76)
 
         if self.trade_log:
-            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'AROC':>8} | Coverage")
-            print("  " + "-" * 79)
+            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'AROC':>8} | Basket")
+            print("  " + "-" * 84)
             for t in self.trade_log[:10]:
                 print(
                     f"  {t.iso_time:<20} | "
@@ -912,7 +1036,7 @@ class ReplayHarness:
                     f"${t.guaranteed_payout:>9.2f} | "
                     f"${t.net_pnl:>9.2f} | "
                     f"{t.aroc:>7.2f}x | "
-                    f"{t.coverage_status}"
+                    + ("NO" if t.basket == NO_BASKET else f"YES {t.coverage_status}")
                 )
             if len(self.trade_log) > 10:
                 print(f"  ... [{len(self.trade_log) - 10} additional trades logged]")

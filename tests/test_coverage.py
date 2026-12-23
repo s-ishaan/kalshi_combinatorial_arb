@@ -293,7 +293,7 @@ class TestReplayCoverage(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             harness.print_report()
-        self.assertIn("Coverage Skipped:        gap 1, overlap 1, unverified 4", out.getvalue())
+        self.assertIn("YES Coverage Skipped:    gap 1, overlap 1, unverified 4 (YES-basket eligibility only)", out.getvalue())
 
     def test_assumed_snapshots_solved_and_reported_separately(self):
         """
@@ -330,9 +330,9 @@ class TestReplayCoverage(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             harness.print_report()
         text = out.getvalue()
-        self.assertIn("Solved Snapshots:        verified 2, assumed 3", text)
-        self.assertIn("Verified: 2 trades", text)
-        self.assertIn("Assumed:  3 trades", text)
+        self.assertIn("YES Solved Snapshots:    verified 2, assumed 3", text)
+        self.assertIn("YES verified: 2 trades", text)
+        self.assertIn("YES assumed:  3 trades", text)
         self.assertIn(f"net PnL ${a['net_pnl']:,.2f}", text)
         self.assertIn("CONDITIONAL: whole-degree settlement assumed from history; not risk-free", text)
 
@@ -371,8 +371,9 @@ def scan(client):
 
 class TestLiveCoverage(unittest.TestCase):
     def test_seven_candidate_event_is_unverified_and_shows_no_profit(self):
-        """Like KXNEWPOPE-70: 7 custom-strike candidates. YES asks of 0.15 each would sum to 1.05,
-        but cheaper books would look like a huge 'arbitrage' - the scanner must not even fetch them."""
+        """Like KXNEWPOPE-70: 7 custom-strike candidates. The YES basket is refused (cheaper books
+        would look like a huge 'arbitrage'). The NO basket, which needs only at most one YES,
+        is still evaluated, so the books are fetched; these mock books have no YES bids."""
         pope = {"event_ticker": "KXNEWPOPE-70", "series_ticker": "KXNEWPOPE", "title": "Who will the next Pope be?",
                 "mutually_exclusive": True,
                 "markets": [{"ticker": f"KXNEWPOPE-70-C{i}", "strike_type": "custom"} for i in range(7)]}
@@ -382,7 +383,10 @@ class TestLiveCoverage(unittest.TestCase):
         self.assertIn("no profit shown", text)
         self.assertNotIn("ARBITRAGE", text)
         self.assertNotIn("Net Profit", text)
-        self.assertEqual(client.book_calls, [])
+        self.assertIn("YES basket not evaluated", text)
+        self.assertNotIn("[YES Depth]", text)
+        self.assertIn("[NO Depth]: 0 NO ask levels", text)
+        self.assertEqual(len(client.book_calls), 7)
 
     def test_verified_event_is_solved(self):
         # <= 6999.9999 and >= 7000 on the KXINX 0.0001 grid: a complete 2-way split.

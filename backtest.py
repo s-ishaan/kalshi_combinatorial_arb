@@ -5,8 +5,8 @@ and capacity curve generation.
 from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
 from book import BookLevel
-from solver import solve_combinatorial_arbitrage
-from fees import DEFAULT_BALANCE_PRECISION, DEFAULT_FEE_TYPE
+from solver import NO_BASKET, YES_BASKET, solve_basket
+from fees import DEFAULT_BALANCE_PRECISION, DEFAULT_FEE_TYPE, taker_fee_per_contract
 
 
 @dataclass
@@ -40,9 +40,13 @@ def simulate_execution(
     num_outcomes: int,
     config: BacktestConfig,
     capital_cap: Optional[float] = None,
+    basket: str = YES_BASKET,
 ) -> Dict[str, Any]:
     """
     Simulates realistic market order execution under latency and adverse queue competition.
+
+    basket: "yes" (levels are YES asks) or "no" (levels are NO asks); both get the same
+    depth haircut and go to the same solver core.
 
     1. Decay Model:
        Survival probability P(alive) = 0.5 ** (latency_ms / half_life_ms)
@@ -65,7 +69,8 @@ def simulate_execution(
         for lvl in levels
     ]
 
-    result = solve_combinatorial_arbitrage(
+    result = solve_basket(
+        basket,
         num_outcomes=num_outcomes,
         levels=haircut_levels,
         fee_multiplier=config.fee_multiplier,
@@ -78,6 +83,7 @@ def simulate_execution(
 
     if not result["arbitrage_found"]:
         return {
+            "basket": basket,
             "executed": False,
             "net_pnl": 0.0,
             "capital_deployed": 0.0,
@@ -97,6 +103,7 @@ def simulate_execution(
     aroc = (net_pnl / capital_deployed) / tau_years if capital_deployed > 0 else 0.0
 
     return {
+        "basket": basket,
         "executed": True,
         "net_pnl": round(float(net_pnl), 4),
         "capital_deployed": round(float(capital_deployed), 4),
@@ -107,6 +114,44 @@ def simulate_execution(
         "survival_prob": round(float(decay_factor), 4),
         "effective_fill_factor": round(float(effective_factor), 4),
     }
+
+
+def top_of_book_edge(
+    basket: str,
+    levels: List[BookLevel],
+    num_outcomes: int,
+    fee_multiplier: float = 1.0,
+) -> Optional[float]:
+    """
+    Best top-of-book edge per $1 set, after unrounded taker fees (fee(P) = M*0.07*P*(1-P)).
+
+    YES: 1 - sum_m (ask_m + fee(ask_m)) over every outcome's best YES ask; None unless
+         every outcome has an ask. (Coverage gating is the caller's job.)
+    NO:  sum (bid_m - fee(bid_m)) - 1 over outcomes whose best YES bid bid_m = 1 - best
+         NO ask exceeds its fee; None unless at least two outcomes qualify. Buying one NO
+         on each such outcome costs sum (1 - bid_m + fee) and pays |S| - 1 at worst; the
+         fee on a NO at 1 - bid equals the fee at bid.
+    """
+    best: Dict[int, float] = {}
+    for lvl in levels:
+        if 0 <= lvl.outcome_idx < num_outcomes and lvl.quantity > 0:
+            if lvl.outcome_idx not in best or lvl.price < best[lvl.outcome_idx]:
+                best[lvl.outcome_idx] = lvl.price
+    if basket == YES_BASKET:
+        if len(best) < num_outcomes:
+            return None
+        return 1.0 - sum(p + taker_fee_per_contract(p, fee_multiplier) for p in best.values())
+    if basket == NO_BASKET:
+        terms = []
+        for no_ask in best.values():
+            bid = 1.0 - no_ask
+            fee = taker_fee_per_contract(bid, fee_multiplier)
+            if bid > fee:
+                terms.append(bid - fee)
+        if len(terms) < 2:
+            return None
+        return sum(terms) - 1.0
+    raise ValueError(f"unknown basket {basket!r}")
 
 
 def generate_capacity_curve(
