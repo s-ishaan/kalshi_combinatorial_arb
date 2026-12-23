@@ -2,7 +2,7 @@
 main.py: Unified CLI & Execution Engine for Prediction Market Combinatorial Arbitrage.
 
 Supported Modes:
-  1. --mode replay   (Default): Historical tick-by-tick order book replay using real-world Kalshi market depth.
+  1. --mode replay   (Default): Order book replay over a synthetic fixture of 1-minute snapshots (not Kalshi data).
   2. --mode live     : Real-time scanner pulling live mutually exclusive events from Kalshi's public API.
   3. --mode benchmark: Synthetic 3-outcome FOMC interest rate decision benchmark with depth capacity curve.
 """
@@ -19,7 +19,7 @@ from feed import KalshiPublicClient, ReplayHarness, parse_kalshi_orderbook
 def run_benchmark() -> None:
     """Runs the 5-stage FOMC simulation benchmark with capacity curves."""
     print("=" * 76)
-    print("  PREDICTION MARKET COMBINATORIAL ARBITRAGE ENGINE - BENCHMARK RUN")
+    print("  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - BENCHMARK RUN")
     print("=" * 76)
 
     outcome_labels = {
@@ -142,10 +142,10 @@ def run_benchmark() -> None:
     print("=" * 76)
 
 
-def run_replay(file_path: str = "data/kalshi_replay_sp500.jsonl") -> None:
-    """Executes tick-by-tick event replay over recorded Kalshi market depth."""
+def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
+    """Replays order book snapshots from a JSONL file (by default, the synthetic fixture)."""
     print("=" * 76)
-    print("  KALSHI REAL-WORLD MARKET DATA REPLAY ENGINE")
+    print("  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - SYNTHETIC FIXTURE REPLAY")
     print("=" * 76)
     print(f"  Source Dataset: {file_path}")
 
@@ -227,18 +227,18 @@ def run_live_scanner(limit: int = 5) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Prediction Market Combinatorial Arbitrage Engine & Real-World Replay Harness"
+        description="Mutually Exclusive Basket Arbitrage Engine & Replay Harness"
     )
     parser.add_argument(
         "--mode",
         choices=["replay", "live", "benchmark"],
         default="replay",
-        help="Execution mode: 'replay' (real historical Kalshi replay), 'live' (live API scanner), 'benchmark' (synthetic FOMC 3-bracket test)",
+        help="Execution mode: 'replay' (synthetic fixture of 1-minute snapshots), 'live' (live API scanner), 'benchmark' (synthetic FOMC 3-bracket test)",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="data/kalshi_replay_sp500.jsonl",
+        default="data/synthetic_replay_sp500.jsonl",
         help="Path to replay dataset file (for --mode replay)",
     )
     args = parser.parse_args()

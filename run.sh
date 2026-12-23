@@ -4,7 +4,7 @@
 # ==============================================================================
 # Executes the entire prediction market arbitrage suite in sequence:
 #   1. Unit Test Suite (15 automated test cases)
-#   2. Historical Tick-by-Tick Market Replay (Real Kalshi depth)
+#   2. Synthetic Fixture Replay (1-minute snapshots, not Kalshi data)
 #   3. Microstructure Benchmark & Diminishing Return Capacity Curve
 #   4. Live Kalshi Public Exchange Scanner
 # ==============================================================================
@@ -19,15 +19,15 @@ YELLOW="\033[33m"
 RESET="\033[0m"
 
 echo -e "${BOLD}${CYAN}======================================================================${RESET}"
-echo -e "${BOLD}${CYAN}  PREDICTION MARKET COMBINATORIAL ARBITRAGE ENGINE - SHOWCASE RUNNER  ${RESET}"
+echo -e "${BOLD}${CYAN}  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - SHOWCASE RUNNER        ${RESET}"
 echo -e "${BOLD}${CYAN}======================================================================${RESET}"
 
 # 1. Automated Test Suite
 echo -e "\n${BOLD}${YELLOW}[STEP 1/4] Running Automated Test Suite (15 Test Cases)...${RESET}"
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# 2. Historical Real-World Replay
-echo -e "\n${BOLD}${YELLOW}[STEP 2/4] Executing Real-World Historical Event Replay (SP500 Depth)...${RESET}"
+# 2. Synthetic Fixture Replay
+echo -e "\n${BOLD}${YELLOW}[STEP 2/4] Replaying Synthetic Fixture (SP500 Bracket, 1-Minute Snapshots)...${RESET}"
 python3 main.py --mode replay
 
 # 3. Benchmark & Capacity Curve

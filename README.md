@@ -1,10 +1,10 @@
-# Prediction Market Combinatorial Arbitrage Engine
+# Prediction Market Mutually Exclusive Basket Arbitrage Engine
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Tests: passing](https://img.shields.io/badge/tests-15%2F15%20passing-brightgreen.svg)]()
 
-A high-performance quantitative trading engine and historical replay harness designed for **event contract combinatorial arbitrage** across mutually exclusive, collectively exhaustive prediction markets (e.g., Kalshi, Polymarket).
+A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
 Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and Arrow-Debreu state price recovery, and an **execution realism simulator** modeling latency decay ($0.5^{\Delta t / t_{1/2}}$), queue priority haircuts, and diminishing marginal AROC across book depth.
 
@@ -21,7 +21,7 @@ Features a **canonical L2 Limit Order Book normalizer**, a **convex linear progr
                        ┌─────────────────────┴─────────────────────┐
                        ▼                                           ▼
              [Mode: --mode live]                        [Mode: --mode replay]
-          Live Event Poller & Scanner             Historical L2 Tick-by-Tick Replay
+          Live Event Poller & Scanner           Synthetic Fixture (1-min snapshots)
                        │                                           │
                        └─────────────────────┬─────────────────────┘
                                              ▼
@@ -114,7 +114,9 @@ kalshi/
 ├── Makefile            # Quick command targets (make demo, make test, make replay, etc.)
 ├── .env.example        # Environment configuration template (API URLs, fees, latencies)
 ├── data/
-│   └── kalshi_replay_sp500.jsonl  # Recorded 25-minute tick-by-tick Kalshi market depth
+│   └── synthetic_replay_sp500.jsonl  # Synthetic fixture: 25 1-minute snapshots (not Kalshi data)
+├── scripts/
+│   └── make_synthetic_replay.py   # Regenerates the synthetic fixture
 ├── tests/
 │   ├── test_book.py    # Order book mapping and aggregation tests
 │   ├── test_solver.py  # LP constraints, budget capping, state price tests
@@ -147,7 +149,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (15 unit tests $\to$ historical replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (15 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -163,19 +165,21 @@ Execution finishes in **~3 seconds** with all-green verification and formatted t
 
 You can also run any component independently:
 
-#### A. Run Historical Event Replay (Default)
-Replays a 25-minute tick-by-tick sequence of real-world Kalshi order book depth:
+#### A. Run Synthetic Fixture Replay (Default)
+Replays a synthetic fixture of 25 1-minute snapshots of a 3-outcome S&P 500 bracket order book, in Kalshi's JSON format:
 ```bash
 python3 main.py --mode replay
 # or: make replay
 ```
 
+> **Note:** The fixture is hand-built; it was not captured from Kalshi. It has two built-in arbitrage windows (snapshots 5–8, where the basket of YES asks sums to $0.91, and 15–18, where it sums to $0.94; every other snapshot sums to $1.04). Its P&L therefore tests the code and is not evidence of a tradable edge. Regenerate it with `python3 scripts/make_synthetic_replay.py data/synthetic_replay_sp500.jsonl`.
+
 **Sample Output:**
 ```text
 ============================================================================
-  HISTORICAL ORDER BOOK REPLAY - EXECUTION REPORT
+  SYNTHETIC FIXTURE REPLAY - EXECUTION REPORT
 ============================================================================
-  Dataset:                 data/kalshi_replay_sp500.jsonl
+  Dataset:                 data/synthetic_replay_sp500.jsonl
   Snapshots Processed:     25
   Opportunities Detected:  8
   Trades Executed:         8

@@ -1,6 +1,6 @@
 """
-feed.py: Real-world market data ingestion, Kalshi public API adapter,
-order book parser, snapshot recorder, and historical replay engine.
+feed.py: Kalshi public API adapter (live market data), order book parser,
+snapshot recorder, and snapshot replay engine.
 """
 from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
@@ -201,8 +201,9 @@ class ReplayTradeRecord:
 
 class ReplayHarness:
     """
-    Event-driven historical backtesting harness.
-    Replays a sequence of recorded L2 market snapshots, solves for combinatorial arbitrage,
+    Event-driven replay harness.
+    Replays a sequence of L2 market snapshots from a JSONL file (e.g. the synthetic
+    fixture, or a file written by record_event_snapshots), solves for combinatorial arbitrage,
     and applies execution realism (queue priority haircuts & latency decay).
     """
     def __init__(
@@ -220,7 +221,7 @@ class ReplayHarness:
 
     def run(self) -> Dict[str, Any]:
         """
-        Executes the tick-by-tick replay through the historical snapshot dataset.
+        Replays each snapshot in the dataset file, in order.
         """
         self.trade_log.clear()
         self.total_snapshots_processed = 0
@@ -303,10 +304,10 @@ class ReplayHarness:
         }
 
     def print_report(self) -> None:
-        """Prints a recruiter-grade performance and trade execution summary."""
+        """Prints a performance and trade execution summary."""
         summary = self.get_summary()
         print("\n" + "=" * 76)
-        print("  HISTORICAL ORDER BOOK REPLAY - EXECUTION REPORT")
+        print("  SYNTHETIC FIXTURE REPLAY - EXECUTION REPORT")
         print("=" * 76)
         print(f"  Dataset:                 {self.replay_file_path}")
         print(f"  Snapshots Processed:     {summary['total_snapshots']}")
