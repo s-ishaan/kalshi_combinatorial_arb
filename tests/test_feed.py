@@ -44,13 +44,20 @@ class TestFeed(unittest.TestCase):
             snap1 = {
                 "timestamp": 1000.0,
                 "event_ticker": "TEST-EVENT",
+                # Below 50 / 50 and above on a step of 1: covers every result.
+                "mutually_exclusive": True,
+                "strike_step": 1,
                 "markets": [
                     {
                         "ticker": "TEST-M0",
+                        "strike_type": "less",
+                        "cap_strike": 50,
                         "orderbook": {"orderbook_fp": {"no_dollars": [["0.6000", "100.00"]]}}
                     },
                     {
                         "ticker": "TEST-M1",
+                        "strike_type": "greater_or_equal",
+                        "floor_strike": 50,
                         "orderbook": {"orderbook_fp": {"no_dollars": [["0.6000", "100.00"]]}}
                     }
                 ]

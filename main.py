@@ -9,6 +9,7 @@ Supported Modes:
 """
 import argparse
 import sys
+import time
 from typing import Optional
 
 from book import OrderBook, ContractType, Side
@@ -21,7 +22,9 @@ from feed import (
     dataset_source_label,
     record_event_snapshots,
     fetch_fee_settings,
+    _fetch_with_retry,
 )
+from coverage import check_coverage, load_allowlist, strike_step_for_series
 from fees import effective_fee_settings, is_supported_fee_type
 
 
@@ -173,13 +176,14 @@ def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
     harness.print_report()
 
 
-def run_live_scanner(limit: int = 5) -> None:
+def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None) -> None:
     """Scans active mutually exclusive events directly from Kalshi's public API."""
     print("=" * 76)
     print("  KALSHI LIVE MARKET SCANNER (PUBLIC UNIFIED FEED)")
     print("=" * 76)
 
-    client = KalshiPublicClient()
+    client = client or KalshiPublicClient()
+    allowlist = load_allowlist()
     series_cache = {}  # series fee settings are fetched once per series
     try:
         events = client.get_mutually_exclusive_events(limit=limit)
@@ -209,14 +213,34 @@ def run_live_scanner(limit: int = 5) -> None:
             + (f" [error: {fee['fee_error']}]" if fee.get("fee_error") else "")
         )
 
-        # Build canonical book
+        coverage = check_coverage(
+            ticker,
+            e.get("mutually_exclusive"),
+            markets,
+            strike_step_for_series(e.get("series_ticker")),
+            allowlist,
+        )
+        print(f"    [Coverage]: {coverage.status} - {coverage.reason}")
+        if not coverage.verified:
+            print("    YES basket not evaluated: outcomes not proven to cover every result (no profit shown).")
+            print("-" * 76)
+            continue
+
+        # Build canonical book; any failed book fetch skips the event.
         book = OrderBook(num_outcomes=len(markets))
+        failed = None
         for outcome_idx, m in enumerate(markets):
-            try:
-                ob = client.get_orderbook(m["ticker"])
-                parse_kalshi_orderbook(book, outcome_idx, ob)
-            except Exception:
-                continue
+            ob, err, _ = _fetch_with_retry(
+                lambda: client.get_orderbook(m["ticker"]), max_retries=2, backoff_base_sec=0.5, sleep_fn=time.sleep
+            )
+            if ob is None:
+                failed = (m["ticker"], err)
+                break
+            parse_kalshi_orderbook(book, outcome_idx, ob)
+        if failed:
+            print(f"    [Depth]: book fetch failed for {failed[0]}: {failed[1]}; skipping event.")
+            print("-" * 76)
+            continue
 
         canonical_asks = book.get_canonical_asks()
         if not canonical_asks:

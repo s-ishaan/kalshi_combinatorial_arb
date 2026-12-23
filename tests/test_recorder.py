@@ -37,6 +37,7 @@ EVENT = {
             "close_time": "2026-12-23T04:59:00Z",
             "strike_type": "less",
             "cap_strike": 50,
+            "status": "active",
         },
         {
             "ticker": "TEST-EVENT-B50",
@@ -44,6 +45,7 @@ EVENT = {
             "close_time": "2026-12-23T04:59:00Z",
             "strike_type": "greater_or_equal",
             "floor_strike": 50,
+            "status": "active",
         },
     ],
 }
@@ -160,6 +162,8 @@ class TestRecorder(unittest.TestCase):
         self.assertIsNone(m1["cap_strike"])
         self.assertEqual(m0["close_time"], "2026-12-23T04:59:00Z")
         self.assertEqual(m0["orderbook"], BOOK)
+        self.assertEqual(m0["status"], "active")
+        self.assertIsNone(snap["strike_step"])  # series TEST is not in the step table
         self.assertIsNotNone(m0["fetched_at"])
         self.assertAlmostEqual(snap["fetch_spread_sec"], m1["fetched_at"] - m0["fetched_at"])
 
@@ -278,11 +282,12 @@ class TestRecorder(unittest.TestCase):
     def test_cut_off_line_then_append(self):
         """A file whose last line was cut off gets a newline before the next snapshot is appended."""
         path = os.path.join(self.tmpdir, "rec.jsonl")
-        self.record(MockClient(self.clock), path, count=1)
+        # Series KXINX has a known step, so the recorded split is verified on replay.
+        self.record(MockClient(self.clock, event_overrides=[{"series_ticker": "KXINX"}]), path, count=1)
         with open(path, "a", encoding="utf-8") as f:
             f.write('{"timestamp": 123, "source": "kalshi_li')  # interrupted write, no newline
 
-        summary = self.record(MockClient(self.clock), path, count=1)
+        summary = self.record(MockClient(self.clock, event_overrides=[{"series_ticker": "KXINX"}]), path, count=1)
         self.assertTrue(summary["repaired_cut_off_line"])
 
         with open(path, encoding="utf-8") as f:
@@ -332,6 +337,18 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(result["malformed_lines_skipped"], 3)
         self.assertEqual(result["total_snapshots"], 2)
 
+    def test_strike_step_saved_from_table(self):
+        path = os.path.join(self.tmpdir, "rec.jsonl")
+        client = MockClient(self.clock, event_overrides=[{"series_ticker": "KXINX"}])
+        self.record(client, path, count=1)
+        snap = read_jsonl(path)[0]
+        self.assertEqual(snap["strike_step"], 0.0001)
+        # less cap 50 / greater_or_equal floor 50 on the 0.0001 grid: replay verifies and trades.
+        cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
+        summary = ReplayHarness(replay_file_path=path, config=cfg).run()
+        self.assertEqual(summary["coverage_skipped"], {"gap": 0, "overlap": 0, "unverified": 0})
+        self.assertEqual(summary["total_trades_executed"], 1)
+
     def test_default_path(self):
         # 2024-10-30 15:00:00 UTC
         self.assertEqual(
@@ -342,8 +359,9 @@ class TestRecorder(unittest.TestCase):
     def test_replay_skips_incomplete_snapshot(self):
         """ReplayHarness skips and counts complete: false snapshots of a recording."""
         path = os.path.join(self.tmpdir, "rec.jsonl")
-        self.record(MockClient(self.clock), path, count=1)
-        self.record(MockClient(self.clock, failures={"TEST-EVENT-B50": "always"}), path, count=1)
+        kxinx = [{"series_ticker": "KXINX"}]  # known strike step -> coverage verified
+        self.record(MockClient(self.clock, event_overrides=kxinx), path, count=1)
+        self.record(MockClient(self.clock, failures={"TEST-EVENT-B50": "always"}, event_overrides=kxinx), path, count=1)
 
         cfg = BacktestConfig(latency_ms=10.0, half_life_ms=50.0, queue_haircut=1.0)
         harness = ReplayHarness(replay_file_path=path, config=cfg)
@@ -362,8 +380,13 @@ class TestRecorder(unittest.TestCase):
         path = os.path.join(self.tmpdir, name)
         with open(path, "w", encoding="utf-8") as f:
             for i, fee_fields in enumerate(fee_fields_list):
-                snap = {"timestamp": 1000.0 + i, "source": "kalshi_live",
-                        "markets": [{"ticker": "A", "orderbook": BOOK}, {"ticker": "B", "orderbook": BOOK}]}
+                # A two-way split that covers every result (verified coverage).
+                snap = {"timestamp": 1000.0 + i, "source": "kalshi_live", "event_ticker": "EV",
+                        "mutually_exclusive": True, "strike_step": 1,
+                        "markets": [
+                            {"ticker": "A", "strike_type": "less", "cap_strike": 50, "orderbook": BOOK},
+                            {"ticker": "B", "strike_type": "greater_or_equal", "floor_strike": 50, "orderbook": BOOK},
+                        ]}
                 snap.update(fee_fields)
                 f.write(json.dumps(snap) + "\n")
         return path

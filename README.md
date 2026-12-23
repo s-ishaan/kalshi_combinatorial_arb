@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-57%2F57%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-84%2F84%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -64,7 +64,20 @@ $$\text{Payoff}(\text{YES}) + \text{Payoff}(\text{NO}) \equiv \$1.00$$
 On Kalshi, resting limit orders are held entirely as bids. A resting bid to buy NO at price $p_{\text{no}}$ with quantity $q$ is equivalent to an offer to sell YES at:
 $$p_{\text{yes}}^{\text{synthetic}} = 1.00 - p_{\text{no}}$$
 
-For an event with $M$ mutually exclusive and collectively exhaustive outcomes $m \in \{0, 1, \dots, M-1\}$, a risk-free arbitrage exists if a basket of 1 YES contract across all $M$ outcomes can be acquired for less than $\$1.00$ net of taker fees:
+**Mutually exclusive is not exhaustive.** Kalshi's `mutually_exclusive` flag means *at most* one of an event's markets resolves YES. It does not promise that one of them *will*: "Who will the next Pope be?" with 7 candidate markets is mutually exclusive, but if anyone else is chosen every market resolves NO and a basket of all 7 YES contracts pays $0. A YES basket is only an arbitrage when the markets are also **collectively exhaustive**. `coverage.py` checks this and gives each event one of four statuses:
+
+| Status | Meaning |
+|---|---|
+| `verified` | `mutually_exclusive` is true **and** either the numeric strikes tile the whole line on the series' known settlement step, or the event is allowlisted in `data/coverage_allowlist.json` with exactly its current market tickers. |
+| `gap` | Numeric strikes on a known step leave some values uncovered (including a missing open lower or upper end). |
+| `overlap` | Numeric strikes on a known step cover some value twice. |
+| `unverified` | Anything else: `mutually_exclusive` false or missing, a series whose step is not in the table, custom/functional/structured/missing strike types, strikes off the step grid, or an allowlist entry whose markets differ. |
+
+Strike semantics, all inclusive on a grid of `step`: `less` covers up to cap − step, `less_or_equal` up to cap, `between` floor to cap, `greater` from floor + step, `greater_or_equal` from floor. The step comes from a per-series table that is never inferred from the strikes; each entry is checked against the series' contract rules. Today only `KXINX` (step 0.0001) is in it. `KXHIGHNY` is left out because its rules don't confirm whole-degree settlement. The allowlist ships empty.
+
+Replay and the live scanner only solve the YES basket for `verified` events. **"Risk-free" in this README and in the program's output applies only to verified events.** (The FOMC benchmark's in-code book is the one exception, because its three outcomes are exhaustive by construction: a cut of 50 bps or more, a 25 bps cut, or a pause/hike.)
+
+For an event with $M$ mutually exclusive and collectively exhaustive (coverage-verified) outcomes $m \in \{0, 1, \dots, M-1\}$, a risk-free arbitrage exists if a basket of 1 YES contract across all $M$ outcomes can be acquired for less than $\$1.00$ net of taker fees:
 $$\sum_{m=0}^{M-1} \min \left( p_{m, \text{ask}} + \text{fee}(p_{m, \text{ask}}) \right) < 1.00$$
 
 **Kalshi taker fee.** Kalshi's fee schedule (effective July 7, 2026) prices the general trading fee by contract price, not as a flat amount:
@@ -115,6 +128,7 @@ $$q_k^{\text{effective}} = q_k \cdot P(\text{survival}) \cdot \kappa_{\text{queu
 kalshi/
 ├── book.py             # Canonical L2 Limit Order Book with synthetic contract mapping
 ├── fees.py             # Kalshi taker fee M*0.07*P*(1-P), order rounding, fee-setting resolution
+├── coverage.py         # Exhaustiveness check: verified / gap / overlap / unverified
 ├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
 ├── backtest.py         # Latency decay, queue haircut simulator & capacity curves
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
@@ -124,6 +138,7 @@ kalshi/
 ├── .env.example        # Environment configuration template (API URLs, fees, latencies)
 ├── data/
 │   ├── synthetic_replay_sp500.jsonl  # Synthetic fixture: 25 1-minute snapshots (not Kalshi data)
+│   ├── coverage_allowlist.json       # Hand-checked exhaustive events with non-numeric strikes (empty)
 │   └── recorded/                     # Live recordings from --mode record (gitignored)
 ├── scripts/
 │   └── make_synthetic_replay.py   # Regenerates the synthetic fixture
@@ -133,6 +148,7 @@ kalshi/
 │   ├── test_backtest.py# Latency decay and capacity curve monotonicity tests
 │   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests
 │   ├── test_fees.py    # Fee formula, rounding, fee types and event overrides
+│   ├── test_coverage.py# Coverage statuses, allowlist, replay and live gating
 │   └── test_recorder.py# Recorder (mocked client) and replay heading tests
 ├── requirements.txt    # Project dependencies
 └── README.md
@@ -165,7 +181,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (57 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (84 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -188,7 +204,7 @@ python3 main.py --mode replay
 # or: make replay
 ```
 
-> **Note:** The fixture is hand-built; it was not captured from Kalshi. It has two built-in arbitrage windows (snapshots 5–8, where the basket of YES asks sums to $0.91, and 15–18, where it sums to $0.94; every other snapshot sums to $1.04). Its P&L therefore tests the code and is not evidence of a tradable edge. Regenerate it with `python3 scripts/make_synthetic_replay.py data/synthetic_replay_sp500.jsonl`.
+> **Note:** The fixture is hand-built; it was not captured from Kalshi. Its three markets (below 5800, 5800–5850, above 5850 on a 0.01 step) are marked mutually exclusive and tile the whole line, so they pass the coverage check. It has two built-in arbitrage windows (snapshots 5–8, where the basket of YES asks sums to $0.91, and 15–18, where it sums to $0.94; every other snapshot sums to $1.04). Its P&L therefore tests the code and is not evidence of a tradable edge. Regenerate it with `python3 scripts/make_synthetic_replay.py data/synthetic_replay_sp500.jsonl`.
 
 **Sample Output:**
 ```text
@@ -200,6 +216,7 @@ python3 main.py --mode replay
   Malformed Lines Skipped: 0
   Incomplete Skipped:      0
   Unsupported Fee Type:    0 skipped
+  Coverage Skipped:        gap 0, overlap 0, unverified 0
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Opportunities Detected:  8
@@ -219,7 +236,7 @@ python3 main.py --mode replay
 ```
 
 #### B. Run Live Kalshi Scanner
-Pulls live mutually exclusive events directly from Kalshi's public exchange API:
+Pulls live mutually exclusive events directly from Kalshi's public exchange API, prints each event's coverage status and reason, and evaluates the YES basket only for `verified` events. It never prints a profit for the others. If any book fetch fails (after 2 retries), it prints the failure and skips the event:
 ```bash
 python3 main.py --mode live
 # or: make live
@@ -235,6 +252,8 @@ The books in a snapshot are fetched one after another, not atomically; each mark
 ```bash
 python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-23.jsonl
 ```
+Each snapshot also saves `strike_step` (from the step table; null if unknown) and each market's Kalshi `status`. Replay uses the saved step, or the table if it is missing, and counts snapshots skipped for each non-verified coverage status. Recordings of a series not in the step table (for example `KXHIGHNY` today) replay with every snapshot `unverified`.
+
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
 Fees: the recorder fetches the series fee settings once, at the start, and re-reads the event's fee overrides (`fee_type_override`, `fee_multiplier_override`) from every snapshot's event fetch, so an event override that changes during a recording is picked up from the next snapshot. A change to the series' own fee settings during a recording is not. It saves the values used in every snapshot as `fee_type`, `fee_multiplier` and `fee_source` (`"event_override"`, `"series"` or `"unavailable"`, with any error in `fee_error`). Replay uses the saved values and never calls the network; if they are missing (as in the synthetic fixture and older recordings) it prints `fee multiplier: assumed 1.0; fee type: assumed quadratic`, and it skips and counts snapshots with an unsupported fee type. The live scanner fetches the series settings once per series and each event's overrides from `GET /events/<ticker>`.
@@ -270,7 +289,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 57 unit tests verify:
+All 84 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
@@ -281,6 +300,7 @@ All 57 unit tests verify:
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
 * Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
+* Coverage: full tilings, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status; the live scanner refuses unverified events (a 7-candidate event shows no profit) and skips events with a failed book fetch.
 
 ---
 

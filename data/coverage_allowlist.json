@@ -1,0 +1,4 @@
+{
+  "description": "Events whose markets are confirmed exhaustive by their rules even though their strikes are not numeric (see coverage.py). Each entry needs event_ticker, the exact set of market_tickers, a reason and a rules_url. If the event's markets differ from market_tickers, the event is unverified.",
+  "entries": []
+}

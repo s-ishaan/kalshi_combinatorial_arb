@@ -11,7 +11,9 @@ starting 2024-10-30 15:00:00 UTC. The YES asks implied by the best NO bids sum t
   * 1.04 at every other step (no arbitrage)
 
 Every snapshot carries "source": "synthetic", which the replay uses for its
-headings.
+headings, plus "mutually_exclusive": true, "strike_step": 0.01 and numeric strikes
+(less than 5800, 5800 to 5850 inclusive, greater than 5850) that tile the whole line,
+so the replay's coverage check verifies it.
 
 Because the arbitrage windows are planted, P&L from replaying this fixture
 exercises the code path; it is not evidence of a tradable edge.
@@ -29,10 +31,13 @@ INTERVAL_SEC = 60.0
 
 EVENT_TICKER = "KXINX-24OCT30-CLOSE"
 EVENT_TITLE = "S&P 500 Daily Closing Bracket"
+STRIKE_STEP = 0.01
+# (ticker, subtitle, strike_type, floor_strike, cap_strike). With step 0.01 these cover
+# (-inf, 5799.99], [5800, 5850] and [5850.01, +inf): every value exactly once.
 MARKETS = [
-    ("KXINX-CLOSE-B5800", "S&P 500 below 5800"),
-    ("KXINX-CLOSE-5800TO5850", "S&P 500 5800 to 5850"),
-    ("KXINX-CLOSE-A5850", "S&P 500 above 5850"),
+    ("KXINX-CLOSE-B5800", "S&P 500 below 5800", "less", None, 5800),
+    ("KXINX-CLOSE-5800TO5850", "S&P 500 5800 to 5850", "between", 5800, 5850),
+    ("KXINX-CLOSE-A5850", "S&P 500 above 5850", "greater", 5850, None),
 ]
 # Resting YES bids are identical in every regime.
 YES_BIDS = [
@@ -73,10 +78,15 @@ def build_snapshot(step: int) -> dict:
         "timestamp": START_TS + step * INTERVAL_SEC,
         "event_ticker": EVENT_TICKER,
         "event_title": EVENT_TITLE,
+        "mutually_exclusive": True,
+        "strike_step": STRIKE_STEP,
         "markets": [
             {
                 "ticker": ticker,
                 "subtitle": subtitle,
+                "strike_type": strike_type,
+                "floor_strike": floor_strike,
+                "cap_strike": cap_strike,
                 "orderbook": {
                     "orderbook_fp": {
                         "no_dollars": no_bids[i],
@@ -84,7 +94,7 @@ def build_snapshot(step: int) -> dict:
                     }
                 },
             }
-            for i, (ticker, subtitle) in enumerate(MARKETS)
+            for i, (ticker, subtitle, strike_type, floor_strike, cap_strike) in enumerate(MARKETS)
         ],
         "source": "synthetic",
     }

@@ -16,6 +16,7 @@ from book import OrderBook
 from solver import solve_combinatorial_arbitrage
 from backtest import BacktestConfig, simulate_execution
 from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
+from coverage import STATUSES, VERIFIED, check_coverage, load_allowlist, strike_step_for_series
 
 
 class KalshiHTTPError(RuntimeError):
@@ -358,6 +359,11 @@ def fetch_fee_settings(
     return resolve_fee_settings(series, event, series_error=series_error, event_error=event_error)
 
 
+def _step_as_number(step) -> Optional[float]:
+    """Strike steps are saved as JSON numbers (null if unknown); replay reads them back via str()."""
+    return None if step is None else float(step)
+
+
 def capture_event_snapshot(
     client: "KalshiPublicClient",
     event_ticker: str,
@@ -409,6 +415,7 @@ def capture_event_snapshot(
         "series_ticker": (event or {}).get("series_ticker"),
         "event_title": (event or {}).get("title"),
         "mutually_exclusive": (event or {}).get("mutually_exclusive"),
+        "strike_step": _step_as_number(strike_step_for_series((event or {}).get("series_ticker"))),
         "fee_type": (fee_settings or {}).get("fee_type"),
         "fee_multiplier": (fee_settings or {}).get("fee_multiplier"),
         "fee_source": (fee_settings or {}).get("fee_source", "unavailable"),
@@ -444,6 +451,7 @@ def capture_event_snapshot(
             "strike_type": m.get("strike_type"),
             "floor_strike": m.get("floor_strike"),
             "cap_strike": m.get("cap_strike"),
+            "status": m.get("status"),
             "orderbook": ob,
             "error": err,
             "attempts": attempts,
@@ -638,6 +646,8 @@ class ReplayHarness:
         self.incomplete_snapshots_skipped: int = 0
         self.unsupported_fee_type_skipped: int = 0
         self.malformed_lines_skipped: int = 0
+        self.coverage_skipped: Dict[str, int] = {s: 0 for s in STATUSES if s != VERIFIED}
+        self.coverage_reasons: Dict[str, str] = {}
         self.opportunities_detected: int = 0
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
@@ -647,6 +657,9 @@ class ReplayHarness:
         """
         Replays each snapshot in the dataset file, in order. Never calls the network.
         Malformed lines (e.g. cut off by an interrupted write) are skipped and counted.
+        The YES basket is only solved when coverage.check_coverage says the snapshot's
+        markets are verified to cover every result (saved strike_step, else the step
+        table); snapshots with any other status are skipped and counted per status.
 
         Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
@@ -658,8 +671,11 @@ class ReplayHarness:
         self.incomplete_snapshots_skipped = 0
         self.unsupported_fee_type_skipped = 0
         self.malformed_lines_skipped = 0
+        self.coverage_skipped = {s: 0 for s in STATUSES if s != VERIFIED}
+        self.coverage_reasons = {}
         self.opportunities_detected = 0
         self.sources = set()
+        allowlist = load_allowlist()
         self.fee_notes = set()
         self.fee_multipliers_used = set()
 
@@ -694,6 +710,22 @@ class ReplayHarness:
                 snapshot_config = dataclasses.replace(
                     self.config, fee_type=fee_type, fee_multiplier=fee_multiplier
                 )
+
+                # Only a basket that provably covers every result is an arbitrage.
+                step = snapshot.get("strike_step")
+                if step is None:
+                    step = strike_step_for_series(snapshot.get("series_ticker"))
+                coverage = check_coverage(
+                    snapshot.get("event_ticker"),
+                    snapshot.get("mutually_exclusive"),
+                    snapshot.get("markets", []),
+                    step,
+                    allowlist,
+                )
+                if not coverage.verified:
+                    self.coverage_skipped[coverage.status] += 1
+                    self.coverage_reasons.setdefault(coverage.status, coverage.reason)
+                    continue
                 ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
@@ -756,6 +788,8 @@ class ReplayHarness:
             "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
             "unsupported_fee_type_skipped": self.unsupported_fee_type_skipped,
             "malformed_lines_skipped": self.malformed_lines_skipped,
+            "coverage_skipped": dict(self.coverage_skipped),
+            "coverage_reasons": dict(self.coverage_reasons),
             "fee_notes": sorted(self.fee_notes),
             "fee_multipliers_used": sorted(self.fee_multipliers_used),
             "source_label": self.source_label,
@@ -784,6 +818,13 @@ class ReplayHarness:
         print(f"  Malformed Lines Skipped: {summary['malformed_lines_skipped']}")
         print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
         print(f"  Unsupported Fee Type:    {summary['unsupported_fee_type_skipped']} skipped")
+        skipped = summary["coverage_skipped"]
+        print(
+            "  Coverage Skipped:        "
+            + ", ".join(f"{status} {skipped[status]}" for status in ("gap", "overlap", "unverified"))
+        )
+        for status, reason in sorted(summary["coverage_reasons"].items()):
+            print(f"    first {status} reason: {reason}")
         multipliers = ", ".join(f"{m:g}" for m in summary["fee_multipliers_used"]) or "n/a"
         print(f"  Fee Multiplier(s) Used:  {multipliers}")
         if summary["fee_notes"]:
