@@ -246,23 +246,76 @@ def _money(x: float) -> str:
 # Used only when no market of an event has an expected_expiration_time or close_time.
 LIVE_DEFAULT_DAYS_TO_EXPIRY = 7.0
 
+PLANNED_EDGE_LABEL = "PLANNED EDGE (if every leg fills)"
 
-def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None) -> None:
-    """Scans active mutually exclusive events directly from Kalshi's public API."""
+
+def _print_live_plan(
+    plan: dict, book: OrderBook, basket: str, num_outcomes: int, config: BacktestConfig,
+    fee_multiplier: float, extra_label: str = "",
+) -> None:
+    """Prints a live basket's plan (sized on queue-haircut depth) and its leg-risk summary."""
+    print(f"    *** {PLANNED_EDGE_LABEL}" + (f"; {extra_label}" if extra_label else "") + " ***")
+    bids = book.get_bids(ContractType.YES if basket == "yes" else ContractType.NO)
+    model = LegRiskModel(
+        legs_from_plan(plan, bids), basket, num_outcomes,
+        planned_profit=plan["net_profit"], planned_cost=plan["total_cost"],
+        queue_haircut=config.queue_haircut, unwind_slippage=config.unwind_slippage,
+        fee_multiplier=fee_multiplier,
+    )
+    print(
+        f"    Planned Payout: ${plan['guaranteed_payout']:,.2f} | Planned Cost: ${plan['total_cost']:,.2f} | "
+        f"Planned Profit: ${plan['net_profit']:,.2f} ({len(model.legs)} legs)"
+    )
+    p = config.leg_fill_probability
+    rhos = sorted({0.0, 0.5, 1.0, config.leg_correlation})
+    dists = {rho: model.distribution(p, rho) for rho in rhos}
+    print("    Expected P&L: " + ", ".join(f"{_dollars(dists[r]['expected_pnl'])} (rho {r:g})" for r in rhos)
+          + f" | P(loss) {dists[0.0]['p_loss']:.3f} (rho 0)")
+    be = model.break_even_p()
+    print(f"    Break-even Leg Fill p (rho 0): {'none' if be is None else f'{be:.3f}'} "
+          f"(assumed p = {p:.6f})")
+    if dists[config.leg_correlation]["expected_pnl"] < 0:
+        print(f"    [!] NEGATIVE EXPECTED P&L at rho {config.leg_correlation:g}")
+
+
+def run_live_scanner(
+    limit: int = 5,
+    client: Optional[KalshiPublicClient] = None,
+    config: Optional[BacktestConfig] = None,
+    capital: Optional[float] = DEFAULT_REPLAY_CAPITAL,
+    event: Optional[str] = None,
+) -> None:
+    """
+    Scans mutually exclusive events from Kalshi's public API (or one event, with `event`).
+    Baskets are sized on queue-haircut depth and reported with their leg risk. `capital`
+    limits each event: the YES basket is planned first and the NO basket gets the rest.
+    """
     print("=" * 76)
-    print("  KALSHI LIVE MARKET SCANNER (PUBLIC UNIFIED FEED)")
+    print("  KALSHI LIVE MARKET SCANNER (PUBLIC API, READ-ONLY)")
     print("=" * 76)
 
+    config = config or assumed_config()
+    print(f"Assumed: {_assumptions_line(config)}")
+    print(f"Capital limit per event: {'none' if capital is None else _dollars(capital)}")
     client = client or KalshiPublicClient()
     allowlist = load_allowlist()
     series_cache = {}  # series fee settings are fetched once per series
     try:
-        events = client.get_mutually_exclusive_events(limit=limit)
+        if event:
+            events = [client.get_event(event)]
+            if not events[0]:
+                print(f"[!] Event {event} not found.")
+                return
+        else:
+            events = client.get_mutually_exclusive_events(limit=limit)
     except Exception as e:
         print(f"[!] Error connecting to Kalshi API: {e}")
         return
 
-    print(f"Discovered {len(events)} active mutually exclusive events:\n")
+    if event:
+        print(f"Scanning event {event}:\n")
+    else:
+        print(f"Discovered {len(events)} active mutually exclusive events:\n")
 
     for idx, e in enumerate(events, 1):
         ticker = e["event_ticker"]
@@ -270,6 +323,10 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
         markets = e.get("markets", [])
         print(f"[{idx}] {ticker}: {title}")
         print(f"    Constituent Markets: {len(markets)}")
+        if len(markets) < 2:
+            print("    Fewer than two markets; skipping event.")
+            print("-" * 76)
+            continue
 
         # Fee overrides are read from the event object itself (GET /events/<ticker>).
         fee = fetch_fee_settings(client, ticker, series_cache=series_cache)
@@ -300,7 +357,7 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
         if not yes_ok:
             print("    YES basket not evaluated: outcomes not proven to cover every result (no profit shown).")
         elif coverage.assumed:
-            # Assumed events may be solved, but no result is an arbitrage or risk-free.
+            # Assumed events may be solved, but no result is risk-free.
             print(f"    {coverage.conditional_label}")
         if not no_ok:
             why = "coverage found an overlap" if refusal == "overlap" else "mutually_exclusive is not true"
@@ -321,7 +378,7 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
         else:
             print(f"    [Expiry]: {days:.2f} days to the latest {field}")
 
-        # Build the book (YES asks and NO asks); any failed book fetch skips the event.
+        # Build the book (asks and bids on both sides); any failed book fetch skips the event.
         book = OrderBook(num_outcomes=len(markets))
         failed = None
         for outcome_idx, m in enumerate(markets):
@@ -337,49 +394,47 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             print("-" * 76)
             continue
 
-        solve_kwargs = dict(
-            num_outcomes=len(markets), fee_multiplier=fee_multiplier, fee_type=fee_type, days_to_expiry=days
-        )
+        num = len(markets)
+        remaining = capital
+
+        def plan(levels, basket):
+            return plan_basket(
+                levels, num, basket, queue_haircut=config.queue_haircut, fee_multiplier=fee_multiplier,
+                days_to_expiry=days, annual_hurdle_rate=config.annual_hurdle_rate,
+                max_capital=remaining, fee_type=fee_type,
+            )
 
         if yes_ok:
             canonical_asks = book.get_canonical_asks()
             outcomes_covered = len({lvl.outcome_idx for lvl in canonical_asks})
-            print(f"    [YES Depth]: {len(canonical_asks)} ask levels across {outcomes_covered}/{len(markets)} outcomes.")
+            print(f"    [YES Depth]: {len(canonical_asks)} ask levels across {outcomes_covered}/{num} outcomes.")
             if not canonical_asks:
                 print("    [YES]: No resting liquidity found in book.")
-            elif outcomes_covered == len(markets):
-                res = solve_combinatorial_arbitrage(levels=canonical_asks, **solve_kwargs)
-                if res["arbitrage_found"] and coverage.assumed:
-                    print(f"    *** {coverage.conditional_label} ***")
-                    print(
-                        f"    Basket Payout (if the assumption holds): ${res['guaranteed_payout']:,.2f} | "
-                        f"Cost: ${res['total_cost']:,.2f} | Conditional Net: ${res['net_profit']:,.2f}"
-                    )
-                elif res["arbitrage_found"]:
-                    print(f"    *** LIVE ARBITRAGE FOUND! ***")
-                    print(f"    Gross Payout: ${res['guaranteed_payout']:,.2f} | Cost: ${res['total_cost']:,.2f} | Net Profit: ${res['net_profit']:,.2f}")
+            elif outcomes_covered == num:
+                res = plan(canonical_asks, "yes")
+                if res["arbitrage_found"]:
+                    _print_live_plan(res, book, "yes", num, config, fee_multiplier,
+                                     coverage.conditional_label if coverage.assumed else "")
+                    if remaining is not None:
+                        remaining = max(0.0, remaining - res["total_cost"])
                 else:
                     top_sum = sum(
                         min(lvl.price for lvl in canonical_asks if lvl.outcome_idx == m)
-                        for m in range(len(markets))
+                        for m in range(num)
                     )
-                    edge = top_of_book_edge("yes", canonical_asks, len(markets), fee_multiplier)
-                    print(f"    Top-of-Book Implied Sum: ${top_sum:.4f}; edge after fees {_money(edge)} (No discount currently)")
+                    edge = top_of_book_edge("yes", canonical_asks, num, fee_multiplier)
+                    print(f"    Top-of-Book Ask Sum: ${top_sum:.4f}; edge after fees {_money(edge)} (no trade)")
             else:
                 print("    [YES]: Some outcomes have no resting asks; basket unavailable.")
 
         if no_ok:
             no_asks = book.get_no_asks()
             no_outcomes = len({lvl.outcome_idx for lvl in no_asks})
-            print(f"    [NO Depth]: {len(no_asks)} NO ask levels (from YES bids) across {no_outcomes}/{len(markets)} outcomes.")
-            res = solve_no_basket(levels=no_asks, **solve_kwargs)
-            edge = top_of_book_edge("no", no_asks, len(markets), fee_multiplier)
+            print(f"    [NO Depth]: {len(no_asks)} NO ask levels (from YES bids) across {no_outcomes}/{num} outcomes.")
+            edge = top_of_book_edge("no", no_asks, num, fee_multiplier)
+            res = plan(no_asks, "no") if no_asks and remaining != 0.0 else {"arbitrage_found": False}
             if res["arbitrage_found"]:
-                print(f"    *** {NO_BASKET_LABEL} ***")
-                print(
-                    f"    NO Basket Payout (if at most one YES): ${res['guaranteed_payout']:,.2f} | "
-                    f"Cost: ${res['total_cost']:,.2f} | Net: ${res['net_profit']:,.2f}"
-                )
+                _print_live_plan(res, book, "no", num, config, fee_multiplier, NO_BASKET_LABEL)
             elif edge is None:
                 print("    [NO]: fewer than two outcomes have YES bids above their fee; basket unavailable.")
             else:
@@ -405,9 +460,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--limit", type=int, default=5,
-        help="Events to scan (for --mode live, default 5)",
+        help="Mutually exclusive events to scan (for --mode live, default 5; at most 20 API pages are read)",
     )
-    # Execution assumptions (replay and benchmark). None of these is measured.
+    # Execution assumptions (replay, benchmark and live). None of these is measured.
     parser.add_argument("--latency-ms", type=float, default=DEFAULT_LATENCY_MS,
                         help=f"Assumed order latency in ms (default {DEFAULT_LATENCY_MS:g})")
     parser.add_argument("--half-life-ms", type=float, default=DEFAULT_HALF_LIFE_MS,
@@ -420,8 +475,9 @@ def main() -> None:
     parser.add_argument("--unwind-slippage", type=float, default=DEFAULT_UNWIND_SLIPPAGE,
                         help=f"Assumed $ below the bid when unwinding a filled leg (default {DEFAULT_UNWIND_SLIPPAGE:g})")
     parser.add_argument("--capital", type=float, default=DEFAULT_REPLAY_CAPITAL,
-                        help=f"Session capital limit for --mode replay (default {DEFAULT_REPLAY_CAPITAL:g}; 0 or less = no limit)")
-    parser.add_argument("--event", type=str, help="Event ticker to record (for --mode record)")
+                        help=f"Capital limit: per session in --mode replay, per event in --mode live "
+                             f"(default {DEFAULT_REPLAY_CAPITAL:g}; 0 or less = no limit)")
+    parser.add_argument("--event", type=str, help="Event ticker to record (--mode record) or scan (--mode live)")
     parser.add_argument(
         "--interval", type=float, default=60.0,
         help="Seconds between snapshot starts (for --mode record, default 60)",
@@ -462,10 +518,13 @@ def main() -> None:
     except ValueError as e:
         parser.error(str(e))
 
+    if args.limit <= 0:
+        parser.error("--limit must be positive")
+    capital = args.capital if args.capital > 0 else None
     if args.mode == "replay":
-        run_replay(args.dataset, config=config, capital=args.capital if args.capital > 0 else None)
+        run_replay(args.dataset, config=config, capital=capital)
     elif args.mode == "live":
-        run_live_scanner(limit=args.limit)
+        run_live_scanner(limit=args.limit, config=config, capital=capital, event=args.event)
     elif args.mode == "benchmark":
         run_benchmark(config)
 

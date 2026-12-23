@@ -135,7 +135,7 @@ class TestLiveTimeToClose(unittest.TestCase):
     def test_uses_close_time(self):
         text = self.scan(close="2026-12-23T12:00:00Z")
         self.assertIn("[Expiry]: 1.50 days to the latest close_time", text)
-        self.assertIn("LIVE ARBITRAGE FOUND", text)
+        self.assertIn("PLANNED EDGE (if every leg fills)", text)
 
     def test_prefers_expected_expiration(self):
         text = self.scan(close="2026-12-23T00:00:00Z", expected="2026-12-24T00:00:00Z")
@@ -143,7 +143,7 @@ class TestLiveTimeToClose(unittest.TestCase):
 
     def test_long_horizon_refused(self):
         text = self.scan(close="2028-12-22T00:00:00Z")
-        self.assertNotIn("ARBITRAGE FOUND", text)
+        self.assertNotIn("PLANNED EDGE", text)
 
     def test_missing_assumes_default(self):
         self.assertIn("[Expiry]: days to expiry: assumed 7", self.scan())

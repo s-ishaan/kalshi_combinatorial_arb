@@ -9,6 +9,7 @@ from typing import Callable, List, Dict, Any, Optional, Set, Tuple
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -80,16 +81,29 @@ class KalshiPublicClient:
         except urllib.error.URLError as e:
             raise RuntimeError(f"Failed to connect to Kalshi API: {e.reason}") from e
 
-    def get_mutually_exclusive_events(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_mutually_exclusive_events(
+        self, limit: int = 50, max_pages: int = 20, page_size: int = 200
+    ) -> List[Dict[str, Any]]:
         """
-        Retrieves active events flagged with mutually_exclusive=True containing >= 2 markets.
+        Returns up to `limit` open events flagged mutually_exclusive=True with >= 2 markets.
+        Follows the API cursor until that many are found or `max_pages` pages have been read.
         """
-        data = self._get(f"/events?status=open&with_nested_markets=true&limit={limit}")
-        events = data.get("events", [])
-        return [
-            e for e in events
-            if e.get("mutually_exclusive") is True and len(e.get("markets", [])) >= 2
-        ]
+        found: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        for _ in range(max_pages):
+            query = f"/events?status=open&with_nested_markets=true&limit={page_size}"
+            if cursor:
+                query += f"&cursor={urllib.parse.quote(cursor)}"
+            data = self._get(query)
+            for e in data.get("events", []) or []:
+                if e.get("mutually_exclusive") is True and len(e.get("markets", []) or []) >= 2:
+                    found.append(e)
+                    if len(found) >= limit:
+                        return found
+            cursor = data.get("cursor")
+            if not cursor:
+                break
+        return found
 
     def get_event(self, event_ticker: str) -> Dict[str, Any]:
         """Fetches full metadata and nested market tickers for a specific event."""

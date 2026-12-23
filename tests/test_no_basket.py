@@ -8,6 +8,7 @@ at P as for a YES at 1 - P. A YES bid at b is a NO ask at 1 - b.
 import contextlib
 import io
 import json
+import re
 import os
 import random
 import shutil
@@ -346,10 +347,12 @@ class LiveClient:
         return self.books[ticker]
 
 
-def scan(client, limit=5):
+def scan(client, limit=5, **kwargs):
+    # Haircut 1.0 so the hand-worked full-book targets apply; other assumptions at their defaults.
+    kwargs.setdefault("config", main.assumed_config(queue_haircut=1.0))
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        main.run_live_scanner(limit=limit, client=client)
+        main.run_live_scanner(limit=limit, client=client, **kwargs)
     return out.getvalue()
 
 
@@ -366,8 +369,17 @@ class TestLiveNoBasket(unittest.TestCase):
         text = scan(LiveClient([self.event()], self.BOOKS))
         self.assertIn("[Coverage]: unverified", text)
         self.assertIn("YES basket not evaluated", text)
-        self.assertIn("*** NO basket: relies on at most one YES ***", text)
-        self.assertIn("Cost: $88.42 | Net: $11.58", text)  # third target; 7 days still clears the hurdle
+        self.assertIn("*** PLANNED EDGE (if every leg fills); NO basket: relies on at most one YES ***", text)
+        # Third target; 7 days still clears the hurdle. NO asks 0.40 and 0.45 x 100:
+        #   leg A 40.00 + 0.07*100*0.40*0.60 = 41.68; leg B 45.00 + 0.07*100*0.45*0.55 = 46.7325 -> 46.74
+        #   payout 200 - 100 = 100; cost 88.42; planned profit 11.58
+        self.assertIn("Planned Payout: $100.00 | Planned Cost: $88.42 | Planned Profit: $11.58 (2 legs)", text)
+        # No NO bids to unwind into and a lone NO leg's worst case is 0, so one filled leg loses its outlay.
+        # p = 0.680395: rho 0  p^2*11.58 - p(1-p)*(41.68 + 46.74) = 5.3608 - 19.2277 = -13.87
+        #               rho 1  p*11.58 = 7.88; P(loss) = 2p(1-p) = 0.435; break-even p = 88.42/100 = 0.884
+        self.assertIn("Expected P&L: -$13.87 (rho 0), -$2.99 (rho 0.5), $7.88 (rho 1) | P(loss) 0.435 (rho 0)", text)
+        self.assertIn("Break-even Leg Fill p (rho 0): 0.884", text)
+        self.assertIn("[!] NEGATIVE EXPECTED P&L at rho 0", text)
         self.assertNotIn("ARBITRAGE", text.upper())
         self.assertNotIn("RISK-FREE", text.upper())
 
@@ -397,7 +409,73 @@ class TestLiveNoBasket(unittest.TestCase):
         with mock.patch("sys.argv", ["main.py", "--mode", "live", "--limit", "12"]), \
                 mock.patch("main.run_live_scanner") as run:
             main.main()
-        run.assert_called_once_with(limit=12)
+        self.assertEqual(run.call_args.kwargs["limit"], 12)
+        self.assertIsNone(run.call_args.kwargs["event"])
+
+    def test_event_option_scans_one_event(self):
+        client = LiveClient([self.event()], self.BOOKS)
+        client.get_mutually_exclusive_events = None  # must not be called
+        text = scan(client, event="E")
+        self.assertIn("Scanning event E:", text)
+        self.assertIn("[1] E: t", text)
+        with mock.patch("sys.argv", ["main.py", "--mode", "live", "--event", "KXINX-X", "--capital", "50"]), \
+                mock.patch("main.run_live_scanner") as run:
+            main.main()
+        self.assertEqual(run.call_args.kwargs["event"], "KXINX-X")
+        self.assertEqual(run.call_args.kwargs["capital"], 50.0)
+
+    def test_capital_applies_per_event(self):
+        # Two identical events, $50 each: both plans are capped at $50 (+ at most $0.01 per outcome).
+        ev2 = self.event(event_ticker="E2", markets=[{"ticker": "E-A", "strike_type": "custom"},
+                                                     {"ticker": "E-B", "strike_type": "custom"}])
+        text = scan(LiveClient([self.event(), ev2], self.BOOKS), capital=50.0)
+        costs = re.findall(r"Planned Cost: \$([\d.]+)", text)
+        self.assertEqual(len(costs), 2)
+        for c in costs:
+            self.assertLessEqual(float(c), 50.02)
+            self.assertGreater(float(c), 49.0)
+        self.assertIn("Capital limit per event: $50.00", text)
+
+
+class FakeHttp(main.KalshiPublicClient):
+    """Serves /events pages from a list, recording the queries."""
+    def __init__(self, pages):
+        super().__init__()
+        self.pages, self.queries = pages, []
+
+    def _get(self, endpoint):
+        self.queries.append(endpoint)
+        return self.pages[len(self.queries) - 1]
+
+
+def me_event(i, me=True, n=2):
+    return {"event_ticker": f"E{i}", "mutually_exclusive": me, "markets": [{"ticker": f"E{i}-{k}"} for k in range(n)]}
+
+
+class TestEventPaging(unittest.TestCase):
+    def test_limit_counts_mutually_exclusive_events_across_pages(self):
+        pages = [
+            {"events": [me_event(1), me_event(2, me=False), me_event(3, n=1)], "cursor": "c1"},
+            {"events": [me_event(4, me=False)], "cursor": "c 2"},
+            {"events": [me_event(5), me_event(6), me_event(7)], "cursor": "c3"},
+        ]
+        client = FakeHttp(pages)
+        found = client.get_mutually_exclusive_events(limit=3)
+        self.assertEqual([e["event_ticker"] for e in found], ["E1", "E5", "E6"])
+        self.assertEqual(len(client.queries), 3)
+        self.assertNotIn("cursor", client.queries[0])
+        self.assertIn("&cursor=c1", client.queries[1])
+        self.assertIn("&cursor=c%202", client.queries[2])
+
+    def test_stops_when_cursor_ends(self):
+        client = FakeHttp([{"events": [me_event(1)], "cursor": ""}])
+        self.assertEqual(len(client.get_mutually_exclusive_events(limit=10)), 1)
+        self.assertEqual(len(client.queries), 1)
+
+    def test_stops_after_twenty_pages(self):
+        client = FakeHttp([{"events": [me_event(i, me=False)], "cursor": f"c{i}"} for i in range(30)])
+        self.assertEqual(client.get_mutually_exclusive_events(limit=5), [])
+        self.assertEqual(len(client.queries), 20)
 
 
 if __name__ == "__main__":

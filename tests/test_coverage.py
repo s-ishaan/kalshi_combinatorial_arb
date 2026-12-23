@@ -398,7 +398,9 @@ class TestLiveCoverage(unittest.TestCase):
               "markets": [mkt("KXINX-TEST-LO", "less", cap=7000), mkt("KXINX-TEST-HI", "greater", floor=6999.9999)]}
         text = scan(LiveMockClient([ev]))
         self.assertIn("[Coverage]: verified", text)
-        self.assertIn("LIVE ARBITRAGE FOUND", text)  # YES asks 0.15 + 0.15 plus fees, well under 1
+        self.assertIn("*** PLANNED EDGE (if every leg fills) ***", text)  # YES asks 0.15 + 0.15 plus fees, well under 1
+        self.assertIn("Expected P&L:", text)
+        self.assertNotIn("ARBITRAGE FOUND", text)
 
     def test_assumed_event_is_conditional_not_arbitrage(self):
         # KXHIGHNY shape: whole-degree step from history -> assumed, solved, labelled CONDITIONAL.
@@ -407,7 +409,8 @@ class TestLiveCoverage(unittest.TestCase):
         text = scan(LiveMockClient([ev]))
         self.assertIn("[Coverage]: assumed", text)
         self.assertIn("CONDITIONAL: whole-degree settlement assumed from history", text)
-        self.assertIn("Conditional Net", text)  # 6 YES asks at 0.15 plus fees: well under 1
+        # 6 YES asks at 0.15 plus fees: well under 1, so a planned edge, labelled CONDITIONAL.
+        self.assertIn("*** PLANNED EDGE (if every leg fills); CONDITIONAL: whole-degree settlement", text)
         self.assertNotIn("ARBITRAGE", text.upper())
         self.assertNotIn("RISK-FREE", text.upper())
         self.assertNotIn("Net Profit", text)
