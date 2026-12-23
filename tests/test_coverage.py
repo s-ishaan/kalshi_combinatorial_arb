@@ -400,7 +400,7 @@ class TestLiveCoverage(unittest.TestCase):
         self.assertIn("[Coverage]: verified", text)
         self.assertIn("*** PLANNED EDGE (if every leg fills) ***", text)  # YES asks 0.15 + 0.15 plus fees, well under 1
         self.assertIn("Expected P&L:", text)
-        self.assertNotIn("ARBITRAGE FOUND", text)
+        self.assertNotIn("LIVE ARBITRAGE", text)
 
     def test_assumed_event_is_conditional_not_arbitrage(self):
         # KXHIGHNY shape: whole-degree step from history -> assumed, solved, labelled CONDITIONAL.

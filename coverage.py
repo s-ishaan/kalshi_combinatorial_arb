@@ -3,9 +3,11 @@ coverage.py: Decides whether an event's markets provably cover every possible re
 
 Kalshi's mutually_exclusive flag means AT MOST one market resolves YES. It does not
 mean that one always does: a "Who will be the next Pope?" event with 7 candidate
-markets is mutually exclusive but not exhaustive. Buying one YES in every market is
-a risk-free arbitrage only when the markets are also exhaustive, so the YES basket is
-only evaluated when coverage is "verified".
+markets is mutually exclusive but not exhaustive. Buying one YES in every market pays
+$1 per set only when the markets are also exhaustive, so the YES basket is only
+evaluated when coverage is "verified" (or "assumed", labelled CONDITIONAL). Even then
+it is not risk-free: legs may not all fill (legrisk.py), and exceptional settlement
+can break the payout.
 
 Statuses
 --------

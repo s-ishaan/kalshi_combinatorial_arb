@@ -100,6 +100,46 @@ class TestSolver(unittest.TestCase):
         self.assertNotIn("state_prices", res)
 
 
+    def test_cheapest_depth_first_matches_lp(self):
+        """The YES basket needs no LP: buying complete sets cheapest effective price first, while a set
+        costs under $1 and the budget allows, gives the same profit. The LP is a convenient general form."""
+        import random
+        from fees import taker_fee_per_contract
+
+        def cheapest_first(levels, M, cap):
+            books = [sorted([lvl.price + taker_fee_per_contract(lvl.price), lvl.quantity]
+                            for lvl in levels if lvl.outcome_idx == m) for m in range(M)]
+            sets = cost = 0.0
+            while all(books):
+                c = sum(b[0][0] for b in books)
+                if c >= 1:
+                    break
+                q = min(b[0][1] for b in books)
+                if cap is not None:
+                    q = min(q, (cap - cost) / c)
+                if q <= 1e-12:
+                    break
+                sets += q
+                cost += c * q
+                for b in books:
+                    b[0][1] -= q
+                    if b[0][1] <= 1e-12:
+                        b.pop(0)
+            return sets - cost
+
+        rng = random.Random(7)
+        for _ in range(200):
+            M = rng.randint(2, 5)
+            levels = [BookLevel(outcome_idx=m, price=round(rng.uniform(0.02, 0.6) * 2 / M, 2),
+                                quantity=float(rng.randint(10, 300)))
+                      for m in range(M) for _ in range(rng.randint(1, 4))]
+            cap = rng.choice([None, 50.0, 500.0])
+            # No hurdle and $0.000001 balance precision, so rounding can't reject a trade.
+            res = solve_combinatorial_arbitrage(num_outcomes=M, levels=levels, annual_hurdle_rate=0.0,
+                                                max_capital=cap, balance_precision=0.000001)
+            self.assertAlmostEqual(res["net_profit"], cheapest_first(levels, M, cap), delta=1e-3)
+
+
 if __name__ == "__main__":
     unittest.main()
 
