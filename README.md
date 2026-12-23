@@ -6,7 +6,7 @@
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay. It also evaluates the **NO basket**: buying NO on two or more outcomes of a mutually exclusive event, which needs only "at most one YES", not exhaustiveness.
 
-Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and Arrow-Debreu state price recovery, and a **leg-risk model** that drops the assumption that every leg fills: each planned basket becomes a P&L distribution (expected P&L, chance of loss, percentiles, worst case) under assumed latency, half-life, queue haircut, leg correlation and unwind slippage. Capacity curves show diminishing marginal AROC across book depth, planned as if every leg fills.
+Features a **canonical L2 Limit Order Book normalizer**, a **convex linear programming (HiGHS) allocation solver** with capital hurdle constraints and per-outcome marginal values, and a **leg-risk model** that drops the assumption that every leg fills: each planned basket becomes a P&L distribution (expected P&L, chance of loss, percentiles, worst case) under assumed latency, half-life, queue haircut, leg correlation and unwind slippage. Capacity curves show diminishing marginal AROC across book depth, planned as if every leg fills.
 
 ---
 
@@ -42,7 +42,7 @@ Features a **canonical L2 Limit Order Book normalizer**, a **convex linear progr
                       │  - Payout floor epigraph constraints         │
                       │  - Cost-of-capital hurdle rate (r * tau)     │
                       │  - Budget capacity constraint                │
-                      │  - Arrow-Debreu state price extraction       │
+                      │  - Marginal value per outcome (LP duals)     │
                       └──────────────────────┬───────────────────────┘
                                              ▼
                       ┌──────────────────────────────────────────────┐
@@ -144,12 +144,10 @@ $$\min_{z} \quad \sum_{k=0}^{K-1} (p_k + \text{fee}(p_k)) x_k - t \quad \iff \qu
 
 **NO basket.** The same LP, with $x_k$ allocating NO asks (from YES bids at $1 - b$) and the payout floors replaced by one per outcome resolving YES plus one for none:
 $$t \le T - N_s \quad \forall s \in \{0, \dots, M-1\}, \qquad t \le T, \qquad \text{where } N_m = \sum_{k \in \text{outcome } m} x_k,\; T = \sum_m N_m$$
-The hurdle, budget and volume constraints, the fee, the per-outcome order rounding and the post-rounding checks are shared (`solver.py`); after rounding the payout is recomputed as $T - \max_m N_m$. Its first $M + 1$ duals are the state prices of "outcome $s$ resolves YES" and "none does".
+The hurdle, budget and volume constraints, the fee, the per-outcome order rounding and the post-rounding checks are shared (`solver.py`); after rounding the payout is recomputed as $T - \max_m N_m$. Its first $M + 1$ duals are the marginal values of "outcome $s$ resolves YES" and "none does".
 
-### 3. Arrow-Debreu State Prices
-The dual variables (shadow prices) of the $M$ payout constraints, $\lambda_0, \dots, \lambda_{M-1}$, satisfy:
-$$\lambda_m = \frac{\partial (\text{Profit})}{\partial (\text{Payout in state } m)}$$
-In the absence of fee distortions, $|\lambda_m|$ recovers the **implied risk-neutral probability distribution** over the mutually exclusive outcome space ($\sum_{m=0}^{M-1} |\lambda_m| \approx 1.00$).
+### 3. Marginal Values
+`marginal_values` are the absolute duals $|\lambda_m|$ of the payout constraints: the LP's marginal value of one more dollar of payout in each outcome. Stationarity on $t$ gives $\sum_m |\lambda_m| = 1 + |\mu|$, where $\mu$ is the hurdle dual, so they sum to 1 by construction when the hurdle isn't binding. They aren't unique at a degenerate solution, and they aren't probabilities.
 
 ### 4. Leg Risk: Not Every Leg Fills
 
@@ -183,7 +181,7 @@ kalshi/
 ├── book.py             # Canonical L2 Limit Order Book with synthetic contract mapping
 ├── fees.py             # Kalshi taker fee M*0.07*P*(1-P), order rounding, fee-setting resolution
 ├── coverage.py         # Exhaustiveness check: verified / assumed / gap / overlap / unverified
-├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
+├── solver.py           # SciPy HiGHS LP solver (epigraph form) and marginal values
 ├── backtest.py         # Sizing on queue-haircut depth & capacity curves (all legs fill)
 ├── legrisk.py          # Leg risk: fill patterns, hold vs unwind, P&L distribution
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
@@ -199,7 +197,7 @@ kalshi/
 │   └── make_synthetic_replay.py   # Regenerates the synthetic fixture
 ├── tests/
 │   ├── test_book.py    # Order book mapping and aggregation tests
-│   ├── test_solver.py  # LP constraints, budget capping, state price tests
+│   ├── test_solver.py  # LP constraints, budget capping, marginal values
 │   ├── test_backtest.py# Sizing and capacity curve monotonicity tests
 │   ├── test_legrisk.py # Leg-risk model: targets, unwinding, Monte Carlo vs exact
 │   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests

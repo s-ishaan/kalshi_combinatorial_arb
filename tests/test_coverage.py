@@ -423,7 +423,7 @@ class TestLiveCoverage(unittest.TestCase):
         self.assertIn("book fetch failed for KXINX-TEST-HI", text)
         self.assertIn("HTTP 503", text)
         self.assertNotIn("ARBITRAGE", text)
-        self.assertNotIn("Implied Sum", text)
+        self.assertNotIn("Ask Sum", text)
 
 
 if __name__ == "__main__":

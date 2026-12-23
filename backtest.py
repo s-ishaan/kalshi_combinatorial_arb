@@ -108,7 +108,7 @@ def simulate_execution(
             "guaranteed_payout": 0.0,
             "aroc": 0.0,
             "allocations": [0.0] * len(levels),
-            "state_prices": result.get("state_prices", []),
+            "marginal_values": result.get("marginal_values", []),
             "leg_fill_probability": round(float(fill_probability), 6),
             "sizing_factor": round(float(effective_factor), 6),
         }
@@ -128,7 +128,7 @@ def simulate_execution(
         "guaranteed_payout": round(float(result["guaranteed_payout"]), 4),
         "aroc": round(float(aroc), 4),
         "allocations": result["allocations"],
-        "state_prices": result.get("state_prices", []),
+        "marginal_values": result.get("marginal_values", []),
         "leg_fill_probability": round(float(fill_probability), 6),
         "sizing_factor": round(float(effective_factor), 6),
     }

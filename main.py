@@ -136,7 +136,7 @@ def run_benchmark(config: Optional[BacktestConfig] = None) -> None:
         for m in range(num_outcomes)
     ]
     top_sum = sum(top_prices)
-    print(f"\n    Top-of-Book Implied Sum: ${top_sum:.2f} (Synthetic discount: ${(1.0 - top_sum):.2f})")
+    print(f"\n    Top-of-Book Ask Sum: ${top_sum:.2f} (discount to $1 before fees: ${(1.0 - top_sum):.2f})")
 
     print("\n[3] Solving Combinatorial Arbitrage on the Full Displayed Book (HiGHS LP Solver):")
     solver_res = solve_combinatorial_arbitrage(
@@ -156,10 +156,9 @@ def run_benchmark(config: Optional[BacktestConfig] = None) -> None:
     print(f"    Total Acquisition Cost:  ${solver_res['total_cost']:,.2f} (including ${solver_res['total_fees']:,.2f} Kalshi taker fees, M=1.0)")
     print(f"    Planned Net Profit:      ${solver_res['net_profit']:,.2f} (full displayed book, all legs fill)")
 
-    print("\n    Extracted Arrow-Debreu State Prices (Implied Risk-Neutral Probabilities):")
-    for m, prob in enumerate(solver_res["state_prices"]):
-        print(f"      P({outcome_labels[m]}): {prob * 100:.2f}%")
-    print(f"      Total Probability Mass: {sum(solver_res['state_prices']) * 100:.2f}%")
+    print("\n    Marginal Value of $1 More Payout per Outcome (LP duals; not probabilities):")
+    for m, value in enumerate(solver_res["marginal_values"]):
+        print(f"      {outcome_labels[m]:<22} {value:.4f}")
 
     print("\n[4] Leg Risk: Planned on Queue-Haircut Depth, Legs May Not All Fill (no capital cap):")
     print(f"    Assumed: {_assumptions_line(config)}")

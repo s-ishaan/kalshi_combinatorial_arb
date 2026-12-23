@@ -1,7 +1,17 @@
 """
 solver.py: Convex optimization (LP) engine using SciPy HiGHS.
 Incorporates Kalshi's price-dependent taker fee (see fees.py), AROC hurdle
-constraints, capital budget capping, and Arrow-Debreu state price extraction.
+constraints and capital budget capping, and reports each outcome's marginal value.
+
+Marginal values are the absolute duals of the payout-floor constraints: the LP's
+marginal value of one more dollar of payout in each outcome (for the NO basket, each
+"s resolves YES" case, then "none"). Stationarity on t gives
+sum(marginal values) = 1 + (hurdle dual), so they sum to 1 by construction when the
+hurdle isn't binding. They aren't unique at a degenerate solution, and they aren't
+probabilities.
+
+The LP is a convenient general form, not a necessity: either basket can also be
+solved by taking the cheapest effective-price depth first.
 """
 from typing import List, Dict, Any, Optional
 import numpy as np
@@ -25,7 +35,7 @@ NO_BASKET = "no"
 BASKETS = (YES_BASKET, NO_BASKET)
 
 
-def _no_arbitrage(K: int, shadow_prices=None, state_prices=None, basket: str = YES_BASKET) -> Dict[str, Any]:
+def _no_arbitrage(K: int, shadow_prices=None, marginal_values=None, basket: str = YES_BASKET) -> Dict[str, Any]:
     return {
         "basket": basket,
         "arbitrage_found": False,
@@ -36,7 +46,7 @@ def _no_arbitrage(K: int, shadow_prices=None, state_prices=None, basket: str = Y
         "order_outlays": [],
         "allocations": [0.0] * K,
         "shadow_prices": shadow_prices or [],
-        "state_prices": state_prices or [],
+        "marginal_values": marginal_values or [],
     }
 
 
@@ -127,7 +137,7 @@ def solve_no_basket(
     After the same per-outcome order rounding, payout = T - max_m N_m (the none-YES
     case pays T, which is never less), and profit and the hurdle are rechecked.
 
-    State prices: the first M + 1 duals, for "s resolves YES" (s = 0..M-1) and "none".
+    Marginal values: the first M + 1 duals, for "s resolves YES" (s = 0..M-1) and "none".
     """
     return _solve_basket(
         NO_BASKET, num_outcomes, levels, fee_multiplier, days_to_expiry,
@@ -240,9 +250,9 @@ def _solve_basket(
         if hasattr(res, "ineqlin") and res.ineqlin is not None
         else []
     )
-    # The payout-floor duals are the Arrow-Debreu state prices: M for the YES basket,
-    # M + 1 (each outcome resolving YES, then none) for the NO basket.
-    state_prices = [abs(float(p)) for p in shadow_prices[:R]] if shadow_prices else []
+    # Marginal values: the payout-floor duals, M for the YES basket and M + 1 (each
+    # outcome resolving YES, then none) for the NO basket. Not probabilities (see top).
+    marginal_values = [abs(float(p)) for p in shadow_prices[:R]] if shadow_prices else []
 
     # Guaranteed payout from the (rounded) allocations.
     per_outcome_contracts = [0.0] * M
@@ -265,7 +275,7 @@ def _solve_basket(
     # Recheck after rounding: profit must be positive and the hurdle must still hold.
     hurdle_ok = hurdle_mult * total_cost <= guaranteed_payout + 1e-9
     if net_profit <= 1e-9 or guaranteed_payout <= 1e-9 or not hurdle_ok:
-        return _no_arbitrage(K, shadow_prices, state_prices, basket=basket)
+        return _no_arbitrage(K, shadow_prices, marginal_values, basket=basket)
 
     return {
         "basket": basket,
@@ -278,5 +288,5 @@ def _solve_basket(
         "allocations": allocations,
         "contracts_per_outcome": [round(c, 6) for c in per_outcome_contracts],
         "shadow_prices": shadow_prices,
-        "state_prices": state_prices,
+        "marginal_values": marginal_values,
     }

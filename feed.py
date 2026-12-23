@@ -730,7 +730,7 @@ class ReplayTradeRecord:
     guaranteed_payout: float   # if all legs fill
     planned_return: float      # planned_profit / capital_deployed, not annualised
     leg_fill_probability: float
-    state_prices: List[float]
+    marginal_values: List[float]
     days_to_expiry: float = 0.0
     coverage_status: str = "verified"   # the snapshot's coverage status
     basket: str = "yes"                 # "yes" or "no"
@@ -1100,7 +1100,7 @@ class ReplayHarness:
             guaranteed_payout=round(plan["guaranteed_payout"], 4),
             planned_return=round(plan["net_profit"] / cost, 6) if cost > 0 else 0.0,
             leg_fill_probability=round(p_fill, 6),
-            state_prices=plan.get("state_prices", []),
+            marginal_values=plan.get("marginal_values", []),
             days_to_expiry=round(days, 6),
             coverage_status=coverage_status,
             basket=basket,

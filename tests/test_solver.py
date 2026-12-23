@@ -1,5 +1,5 @@
 """
-Unit tests for solver.py (Convex LP optimizer, state price recovery, budget constraints).
+Unit tests for solver.py (LP optimizer, marginal values, budget constraints).
 """
 import unittest
 from book import BookLevel
@@ -81,8 +81,8 @@ class TestSolver(unittest.TestCase):
         self.assertAlmostEqual(res["allocations"][2], 50.0, places=2)
         self.assertAlmostEqual(res["allocations"][3], 0.0, places=2)
 
-    def test_state_price_recovery(self):
-        """Arrow-Debreu state prices must sum to ~1.0 (implied probability distribution)."""
+    def test_marginal_values_sum_to_one_without_binding_hurdle(self):
+        """Stationarity on t: the payout-floor duals sum to 1 + hurdle dual, so 1 when the hurdle is slack."""
         levels = [
             BookLevel(outcome_idx=0, price=0.30, quantity=100.0),
             BookLevel(outcome_idx=1, price=0.30, quantity=100.0),
@@ -94,9 +94,10 @@ class TestSolver(unittest.TestCase):
             fee_multiplier=1.0,
         )
         self.assertTrue(res["arbitrage_found"])
-        state_prices = res.get("state_prices", [])
-        self.assertEqual(len(state_prices), 3)
-        self.assertAlmostEqual(sum(state_prices), 1.0, places=2)
+        marginal_values = res.get("marginal_values", [])
+        self.assertEqual(len(marginal_values), 3)
+        self.assertAlmostEqual(sum(marginal_values), 1.0, places=6)
+        self.assertNotIn("state_prices", res)
 
 
 if __name__ == "__main__":
