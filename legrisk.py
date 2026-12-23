@@ -295,10 +295,16 @@ class LegRiskModel:
         rng = np.random.default_rng(self.seed)
         return float(self._mc_values(self._mc_masks(p, rho, self.mc_paths, rng)).mean())
 
-    def break_even_p(self, grid_step: float = 0.0005) -> Optional[float]:
-        """Lowest p above which expected P&L at rho = 0 stays >= 0; None if never."""
+    def break_even_p(self, grid_step: Optional[float] = None) -> Optional[float]:
+        """
+        Lowest p above which expected P&L at rho = 0 stays >= 0; None if never.
+        Scans a grid of p (0.0005 when exact, 0.01 under Monte Carlo, where each
+        evaluation simulates every path), then bisects the last sign change.
+        """
         if self.expected_pnl(1.0) < -_EPS:
             return None
+        if grid_step is None:
+            grid_step = 0.0005 if self.exact else 0.01
         grid = np.round(np.arange(0.0, 1.0 + grid_step / 2, grid_step), 10)
         evs = [self.expected_pnl(float(x)) for x in grid]
         negative = [i for i, ev in enumerate(evs) if ev < -_EPS]
