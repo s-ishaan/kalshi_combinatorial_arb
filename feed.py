@@ -230,14 +230,32 @@ def label_for_sources(sources: Set[Optional[str]]) -> str:
     return UNKNOWN_SOURCE_LABEL
 
 
+def parse_snapshot_line(line: str) -> Optional[Dict[str, Any]]:
+    """
+    Parses one JSONL line into a snapshot dict. Returns None for a malformed line
+    (e.g. one cut off by an interrupted write) or a line that is not a JSON object.
+    """
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def dataset_source_label(file_path: str) -> str:
-    """Reads every snapshot's "source" key in a JSONL file and returns its heading label."""
+    """
+    Reads every snapshot's "source" key in a JSONL file and returns its heading label.
+    Malformed lines are skipped.
+    """
     sources: Set[Optional[str]] = set()
     with open(file_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
-                sources.add(json.loads(line).get("source"))
+            if not line:
+                continue
+            snapshot = parse_snapshot_line(line)
+            if snapshot is not None:
+                sources.add(snapshot.get("source"))
     return label_for_sources(sources)
 
 
@@ -249,6 +267,28 @@ def default_recording_path(event_ticker: str, now: Optional[float] = None) -> st
     ts = time.time() if now is None else now
     date = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
     return os.path.join("data", "recorded", f"{event_ticker}_{date}.jsonl")
+
+
+def ensure_trailing_newline(path: str) -> bool:
+    """
+    If a non-empty file does not end in a newline (its last line was cut off, e.g. by
+    an interrupted write), appends one so the next snapshot starts on its own line.
+    The cut-off line is left in place; replay skips it as malformed.
+    Returns True if a newline was added.
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                return False
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) == b"\n":
+                return False
+    except FileNotFoundError:
+        return False
+    with open(path, "ab") as f:
+        f.write(b"\n")
+    return True
 
 
 def _fetch_with_retry(
@@ -460,8 +500,13 @@ def record_event_snapshots(
         sleep_fn=sleep_fn, time_fn=time_fn,
     )
 
+    repaired = ensure_trailing_newline(path)
+    if repaired and verbose:
+        print(f"  [!] {path} did not end in a newline (cut-off last line); added one before appending.")
+
     summary: Dict[str, Any] = {
         "path": path,
+        "repaired_cut_off_line": repaired,
         "fee_settings": fee_settings,
         "snapshots_saved": 0,
         "incomplete": 0,
@@ -580,6 +625,7 @@ class ReplayHarness:
         self.total_snapshots_processed: int = 0
         self.incomplete_snapshots_skipped: int = 0
         self.unsupported_fee_type_skipped: int = 0
+        self.malformed_lines_skipped: int = 0
         self.opportunities_detected: int = 0
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
@@ -588,6 +634,7 @@ class ReplayHarness:
     def run(self) -> Dict[str, Any]:
         """
         Replays each snapshot in the dataset file, in order. Never calls the network.
+        Malformed lines (e.g. cut off by an interrupted write) are skipped and counted.
 
         Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
@@ -598,6 +645,7 @@ class ReplayHarness:
         self.total_snapshots_processed = 0
         self.incomplete_snapshots_skipped = 0
         self.unsupported_fee_type_skipped = 0
+        self.malformed_lines_skipped = 0
         self.opportunities_detected = 0
         self.sources = set()
         self.fee_notes = set()
@@ -609,7 +657,11 @@ class ReplayHarness:
                 if not line:
                     continue
 
-                snapshot = json.loads(line)
+                snapshot = parse_snapshot_line(line)
+                if snapshot is None:
+                    # e.g. a line cut off by an interrupted write
+                    self.malformed_lines_skipped += 1
+                    continue
                 self.total_snapshots_processed += 1
                 self.sources.add(snapshot.get("source"))
 
@@ -691,6 +743,7 @@ class ReplayHarness:
             "total_snapshots": self.total_snapshots_processed,
             "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
             "unsupported_fee_type_skipped": self.unsupported_fee_type_skipped,
+            "malformed_lines_skipped": self.malformed_lines_skipped,
             "fee_notes": sorted(self.fee_notes),
             "fee_multipliers_used": sorted(self.fee_multipliers_used),
             "source_label": self.source_label,
@@ -716,6 +769,7 @@ class ReplayHarness:
         print("=" * 76)
         print(f"  Dataset:                 {self.replay_file_path}")
         print(f"  Snapshots Processed:     {summary['total_snapshots']}")
+        print(f"  Malformed Lines Skipped: {summary['malformed_lines_skipped']}")
         print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
         print(f"  Unsupported Fee Type:    {summary['unsupported_fee_type_skipped']} skipped")
         multipliers = ", ".join(f"{m:g}" for m in summary["fee_multipliers_used"]) or "n/a"

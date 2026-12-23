@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-55%2F55%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-58%2F58%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -165,7 +165,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (55 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (58 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -197,6 +197,7 @@ python3 main.py --mode replay
 ============================================================================
   Dataset:                 data/synthetic_replay_sp500.jsonl
   Snapshots Processed:     25
+  Malformed Lines Skipped: 0
   Incomplete Skipped:      0
   Unsupported Fee Type:    0 skipped
   Fee Multiplier(s) Used:  1
@@ -230,7 +231,7 @@ Appends snapshots of one event's order books to `data/recorded/<event_ticker>_<U
 python3 main.py --mode record --event KXHIGHNY-26DEC22 --interval 60 --count 120
 # omit --count to record until Ctrl-C
 ```
-The books in a snapshot are fetched one after another, not atomically; each market saves its own `fetched_at`, and the summary prints the widest first-to-last fetch gap. A book that still fails after 3 retries (with backoff, including on HTTP 429) is saved as `orderbook: null` with its error, and the snapshot is marked `complete: false`. Replaying a recording skips and counts incomplete snapshots:
+The books in a snapshot are fetched one after another, not atomically; each market saves its own `fetched_at`, and the summary prints the widest first-to-last fetch gap. A book that still fails after 3 retries (with backoff, including on HTTP 429) is saved as `orderbook: null` with its error, and the snapshot is marked `complete: false`. If a recording's last line was cut off (for example by a crash mid-write), the recorder adds a newline before appending, so new snapshots start on their own line. Replaying a recording skips and counts incomplete snapshots and malformed lines:
 ```bash
 python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-23.jsonl
 ```
@@ -269,7 +270,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 55 unit tests verify:
+All 58 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
@@ -278,6 +279,7 @@ All 55 unit tests verify:
 * Latency decay mathematical properties.
 * Kalshi JSON order book parsing and replay harness execution.
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
+* Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
 
 ---

@@ -18,6 +18,7 @@ from feed import (
     ReplayHarness,
     dataset_source_label,
     default_recording_path,
+    ensure_trailing_newline,
     record_event_snapshots,
 )
 
@@ -265,6 +266,63 @@ class TestRecorder(unittest.TestCase):
         snap = read_jsonl(path)[0]
         self.assertEqual((snap["fee_type"], snap["fee_multiplier"], snap["fee_source"]), ("quadratic", 1, "series"))
         self.assertIn("HTTP 500", snap["fee_error"])
+
+    def test_cut_off_line_then_append(self):
+        """A file whose last line was cut off gets a newline before the next snapshot is appended."""
+        path = os.path.join(self.tmpdir, "rec.jsonl")
+        self.record(MockClient(self.clock), path, count=1)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write('{"timestamp": 123, "source": "kalshi_li')  # interrupted write, no newline
+
+        summary = self.record(MockClient(self.clock), path, count=1)
+        self.assertTrue(summary["repaired_cut_off_line"])
+
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        self.assertEqual(lines[-1], "")  # file ends in a newline
+        self.assertEqual(lines[1], '{"timestamp": 123, "source": "kalshi_li')  # cut-off line kept, alone
+        self.assertEqual(json.loads(lines[2])["source"], "kalshi_live")  # new snapshot on its own line
+
+        cfg = BacktestConfig(latency_ms=10.0, half_life_ms=50.0, queue_haircut=1.0)
+        harness = ReplayHarness(replay_file_path=path, config=cfg)
+        result = harness.run()
+        self.assertEqual(result["malformed_lines_skipped"], 1)
+        self.assertEqual(result["total_snapshots"], 2)
+        self.assertEqual(result["total_trades_executed"], 2)
+        self.assertEqual(dataset_source_label(path), "KALSHI RECORDING")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            harness.print_report()
+        self.assertIn("Malformed Lines Skipped: 1", out.getvalue())
+
+    def test_ensure_trailing_newline_leaves_clean_files_alone(self):
+        empty = os.path.join(self.tmpdir, "empty.jsonl")
+        open(empty, "w").close()
+        clean = os.path.join(self.tmpdir, "clean.jsonl")
+        with open(clean, "w") as f:
+            f.write('{"a": 1}\n')
+        self.assertFalse(ensure_trailing_newline(empty))
+        self.assertFalse(ensure_trailing_newline(clean))
+        self.assertFalse(ensure_trailing_newline(os.path.join(self.tmpdir, "missing.jsonl")))
+        self.assertEqual(os.path.getsize(empty), 0)
+        with open(clean) as f:
+            self.assertEqual(f.read(), '{"a": 1}\n')
+
+    def test_replay_and_label_skip_malformed_lines(self):
+        path = os.path.join(self.tmpdir, "mixed.jsonl")
+        good = {"timestamp": 1.0, "source": "synthetic",
+                "markets": [{"ticker": "A", "orderbook": BOOK}, {"ticker": "B", "orderbook": BOOK}]}
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(good) + "\n")
+            f.write("not json at all\n")
+            f.write("[1, 2, 3]\n")  # valid JSON but not a snapshot object
+            f.write(json.dumps(good) + "\n")
+            f.write('{"timestamp": 3.0, "sour')  # cut off at end of file
+        self.assertEqual(dataset_source_label(path), "SYNTHETIC FIXTURE")
+        cfg = BacktestConfig(latency_ms=10.0, half_life_ms=50.0, queue_haircut=1.0)
+        result = ReplayHarness(replay_file_path=path, config=cfg).run()
+        self.assertEqual(result["malformed_lines_skipped"], 3)
+        self.assertEqual(result["total_snapshots"], 2)
 
     def test_default_path(self):
         # 2024-10-30 15:00:00 UTC
