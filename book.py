@@ -52,6 +52,11 @@ class OrderBook:
         self._canonical_asks: Dict[Tuple[int, float], float] = {}
         # NO ask liquidity, kept separately: (outcome_idx, no_price) -> cumulative_quantity
         self._no_asks: Dict[Tuple[int, float], float] = {}
+        # Raw resting bids, kept for unwinding filled legs:
+        # contract_type -> {(outcome_idx, bid_price): cumulative_quantity}
+        self._bids: Dict[ContractType, Dict[Tuple[int, float], float]] = {
+            ContractType.YES: {}, ContractType.NO: {},
+        }
 
     def add_order(
         self,
@@ -87,6 +92,10 @@ class OrderBook:
 
         key = (outcome_idx, ask_price)
         target[key] = target.get(key, 0.0) + quantity
+        if side == Side.BID:
+            bids = self._bids[contract_type]
+            bid_key = (outcome_idx, round(price, 4))
+            bids[bid_key] = bids.get(bid_key, 0.0) + quantity
 
     def add_direct_yes_ask(self, outcome_idx: int, price: float, quantity: float) -> None:
         """Convenience method for direct YES ask liquidity."""
@@ -109,6 +118,17 @@ class OrderBook:
             BookLevel(outcome_idx=outcome_idx, price=price, quantity=round(qty, 6))
             for (outcome_idx, price), qty in sorted(self._no_asks.items())
         ]
+
+    def get_bids(self, contract_type: ContractType) -> Dict[int, List[Tuple[float, float]]]:
+        """
+        Resting bids for YES or NO contracts, per outcome, best (highest) first:
+        {outcome_idx: [(bid_price, quantity), ...]}. A filled YES leg is sold into the
+        YES bids, a NO leg into the NO bids.
+        """
+        out: Dict[int, List[Tuple[float, float]]] = {}
+        for (outcome_idx, price), qty in sorted(self._bids[contract_type].items(), key=lambda kv: (kv[0][0], -kv[0][1])):
+            out.setdefault(outcome_idx, []).append((price, round(qty, 6)))
+        return out
 
     def get_canonical_asks(self) -> List[BookLevel]:
         """

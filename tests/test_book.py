@@ -92,6 +92,17 @@ class TestOrderBook(unittest.TestCase):
             book.add_yes_bid(0, 1.0, 10.0)
 
 
+    def test_raw_bids_kept_for_unwinding(self):
+        book = OrderBook(num_outcomes=2)
+        book.add_yes_bid(0, 0.20, 100.0)
+        book.add_yes_bid(0, 0.25, 50.0)
+        book.add_yes_bid(0, 0.20, 10.0)                  # aggregates
+        book.add_synthetic_no_bid(1, 0.70, 30.0)
+        book.add_direct_yes_ask(1, 0.40, 5.0)            # asks are not bids
+        self.assertEqual(book.get_bids(ContractType.YES), {0: [(0.25, 50.0), (0.20, 110.0)]})
+        self.assertEqual(book.get_bids(ContractType.NO), {1: [(0.70, 30.0)]})
+
+
 if __name__ == "__main__":
     unittest.main()
 
