@@ -11,7 +11,8 @@ starting 2024-10-30 15:00:00 UTC. The YES asks implied by the best NO bids sum t
   * 1.04 at every other step (no arbitrage)
 
 Every snapshot carries "source": "synthetic", which the replay uses for its
-headings, plus "mutually_exclusive": true, "strike_step": 0.01 and numeric strikes
+headings, plus "mutually_exclusive": true, "strike_step": 0.01 (basis "rules": the
+fixture defines its own grid) and numeric strikes
 (less than 5800, 5800 to 5850 inclusive, greater than 5850) that tile the whole line,
 so the replay's coverage check verifies it.
 
@@ -80,6 +81,7 @@ def build_snapshot(step: int) -> dict:
         "event_title": EVENT_TITLE,
         "mutually_exclusive": True,
         "strike_step": STRIKE_STEP,
+        "strike_step_basis": "rules",
         "markets": [
             {
                 "ticker": ticker,

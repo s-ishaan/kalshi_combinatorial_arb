@@ -164,6 +164,7 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(m0["orderbook"], BOOK)
         self.assertEqual(m0["status"], "active")
         self.assertIsNone(snap["strike_step"])  # series TEST is not in the step table
+        self.assertIsNone(snap["strike_step_basis"])
         self.assertIsNotNone(m0["fetched_at"])
         self.assertAlmostEqual(snap["fetch_spread_sec"], m1["fetched_at"] - m0["fetched_at"])
 
@@ -343,11 +344,24 @@ class TestRecorder(unittest.TestCase):
         self.record(client, path, count=1)
         snap = read_jsonl(path)[0]
         self.assertEqual(snap["strike_step"], 0.0001)
+        self.assertEqual(snap["strike_step_basis"], "rules")
         # less cap 50 / greater_or_equal floor 50 on the 0.0001 grid: replay verifies and trades.
         cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
         summary = ReplayHarness(replay_file_path=path, config=cfg).run()
         self.assertEqual(summary["coverage_skipped"], {"gap": 0, "overlap": 0, "unverified": 0})
         self.assertEqual(summary["total_trades_executed"], 1)
+        self.assertEqual(summary["by_coverage"]["verified"]["trades"], 1)
+
+    def test_history_basis_saved_and_replayed_as_assumed(self):
+        path = os.path.join(self.tmpdir, "rec.jsonl")
+        client = MockClient(self.clock, event_overrides=[{"series_ticker": "KXHIGHNY"}])
+        self.record(client, path, count=1)
+        snap = read_jsonl(path)[0]
+        self.assertEqual((snap["strike_step"], snap["strike_step_basis"]), (1, "history"))
+        cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
+        summary = ReplayHarness(replay_file_path=path, config=cfg).run()
+        self.assertEqual(summary["by_coverage"]["assumed"]["trades"], 1)
+        self.assertEqual(summary["by_coverage"]["verified"]["trades"], 0)
 
     def test_default_path(self):
         # 2024-10-30 15:00:00 UTC
@@ -382,7 +396,7 @@ class TestRecorder(unittest.TestCase):
             for i, fee_fields in enumerate(fee_fields_list):
                 # A two-way split that covers every result (verified coverage).
                 snap = {"timestamp": 1000.0 + i, "source": "kalshi_live", "event_ticker": "EV",
-                        "mutually_exclusive": True, "strike_step": 1,
+                        "mutually_exclusive": True, "strike_step": 1, "strike_step_basis": "rules",
                         "markets": [
                             {"ticker": "A", "strike_type": "less", "cap_strike": 50, "orderbook": BOOK},
                             {"ticker": "B", "strike_type": "greater_or_equal", "floor_strike": 50, "orderbook": BOOK},

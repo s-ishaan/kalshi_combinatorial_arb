@@ -14,12 +14,16 @@ from unittest import mock
 import main
 from backtest import BacktestConfig
 from coverage import (
+    ASSUMED,
     GAP,
     OVERLAP,
     UNVERIFIED,
     VERIFIED,
     check_coverage,
     load_allowlist,
+    resolve_snapshot_step,
+    step_entry_for_series,
+    strike_step_basis_for_series,
     strike_step_for_series,
 )
 from feed import ReplayHarness
@@ -49,8 +53,8 @@ INX = [
 
 
 class TestCheckCoverage(unittest.TestCase):
-    def check(self, markets, step=1, me=True, allowlist=None, event="EV"):
-        return check_coverage(event, me, markets, step, allowlist)
+    def check(self, markets, step=1, me=True, allowlist=None, event="EV", basis="rules"):
+        return check_coverage(event, me, markets, step, allowlist, step_basis=basis)
 
     def test_full_tiling_whole_degrees(self):
         c = self.check(HIGHNY, step=1)
@@ -153,11 +157,75 @@ class TestCheckCoverage(unittest.TestCase):
         allowlist = {"E": {"event_ticker": "E", "market_tickers": ["A"], "reason": "r", "rules_url": "u"}}
         self.assertEqual(self.check([mkt("A", "custom")], me=False, allowlist=allowlist, event="E").status, UNVERIFIED)
 
+    def test_history_basis_is_assumed(self):
+        c = self.check(HIGHNY, step=1, basis="history")
+        self.assertEqual(c.status, ASSUMED, c.reason)
+        self.assertTrue(c.assumed and c.solvable)
+        self.assertFalse(c.verified)
+        self.assertIn("basis is history", c.reason)
+
+    def test_history_basis_does_not_hide_gap_or_overlap(self):
+        self.assertEqual(self.check(HIGHNY[1:], basis="history").status, GAP)
+        self.assertEqual(self.check(HIGHNY + [mkt("T50", "less", cap=50)], basis="history").status, OVERLAP)
+        self.assertEqual(self.check(HIGHNY, step=None, basis="history").status, UNVERIFIED)
+        self.assertEqual(self.check([mkt("A", "custom")], basis="history").status, UNVERIFIED)
+
+    def test_missing_or_unknown_basis_is_unverified(self):
+        for basis in (None, "guess", ""):
+            with self.subTest(basis=basis):
+                c = self.check(HIGHNY, step=1, basis=basis)
+                self.assertEqual(c.status, UNVERIFIED)
+                self.assertIn("no known basis", c.reason)
+
     def test_step_table(self):
         self.assertEqual(strike_step_for_series("KXINX"), Decimal("0.0001"))
-        self.assertIsNone(strike_step_for_series("KXHIGHNY"))  # rules do not confirm whole degrees
-        self.assertIsNone(strike_step_for_series("KXNEWPOPE"))
-        self.assertIsNone(strike_step_for_series(None))
+        self.assertEqual(strike_step_basis_for_series("KXINX"), "rules")
+        # KXHIGHNY: whole degrees inferred from 130 settled events, not stated in its rules.
+        self.assertEqual(strike_step_for_series("KXHIGHNY"), Decimal("1"))
+        self.assertEqual(strike_step_basis_for_series("KXHIGHNY"), "history")
+        self.assertEqual(step_entry_for_series("KXHIGHNY").assumption, "whole-degree settlement")
+        for series in ("KXNEWPOPE", None):
+            self.assertIsNone(strike_step_for_series(series))
+            self.assertIsNone(strike_step_basis_for_series(series))
+        # The table only holds known bases.
+        from coverage import STEP_BASES, STRIKE_STEPS
+        self.assertTrue(all(e.basis in STEP_BASES for e in STRIKE_STEPS.values()))
+
+    def test_table_statuses_for_live_shapes(self):
+        """KXINX verifies, KXHIGHNY is assumed (whole degrees from history)."""
+        for series, markets, expected in (("KXINX", INX, VERIFIED), ("KXHIGHNY", HIGHNY, ASSUMED)):
+            e = step_entry_for_series(series)
+            c = check_coverage("EV", True, markets, e.step, step_basis=e.basis, assumption=e.assumption)
+            self.assertEqual(c.status, expected, c.reason)
+        c = check_coverage("EV", True, HIGHNY, 1, step_basis="history", assumption="whole-degree settlement")
+        self.assertEqual(c.conditional_label, "CONDITIONAL: whole-degree settlement assumed from history")
+
+
+class TestResolveSnapshotStep(unittest.TestCase):
+    def test_no_saved_step_uses_table_for_both(self):
+        self.assertEqual(resolve_snapshot_step({"series_ticker": "KXHIGHNY"})[:2], (Decimal("1"), "history"))
+        self.assertEqual(resolve_snapshot_step({"series_ticker": "KXINX"})[:2], (Decimal("0.0001"), "rules"))
+        self.assertEqual(resolve_snapshot_step({"series_ticker": "KXNEWPOPE"})[:2], (None, None))
+        self.assertEqual(resolve_snapshot_step({})[:2], (None, None))
+
+    def test_saved_step_and_basis_used_as_saved(self):
+        snap = {"series_ticker": "KXHIGHNY", "strike_step": 1, "strike_step_basis": "rules"}
+        self.assertEqual(resolve_snapshot_step(snap)[:2], (1, "rules"))
+
+    def test_saved_step_without_basis_matching_table(self):
+        snap = {"series_ticker": "KXHIGHNY", "strike_step": 1}
+        self.assertEqual(resolve_snapshot_step(snap)[:2], (1, "history"))
+        snap = {"series_ticker": "KXINX", "strike_step": 0.0001}  # float from JSON, compared as Decimal
+        self.assertEqual(resolve_snapshot_step(snap)[:2], (0.0001, "rules"))
+
+    def test_saved_step_without_basis_not_matching_table(self):
+        for snap in ({"series_ticker": "KXHIGHNY", "strike_step": 0.1},
+                     {"series_ticker": "KXUNKNOWN", "strike_step": 1},
+                     {"strike_step": 1}):
+            with self.subTest(snap=snap):
+                step, basis, _ = resolve_snapshot_step(snap)
+                self.assertEqual(step, snap["strike_step"])
+                self.assertIsNone(basis)  # -> unverified
 
 
 class TestAllowlistFile(unittest.TestCase):
@@ -197,7 +265,7 @@ class TestReplayCoverage(unittest.TestCase):
 
     def snap(self, markets, **extra):
         s = {"timestamp": 1.0, "event_ticker": "EV", "mutually_exclusive": True, "strike_step": 1,
-             "markets": [dict(m, orderbook=BOOK) for m in markets]}
+             "strike_step_basis": "rules", "markets": [dict(m, orderbook=BOOK) for m in markets]}
         s.update(extra)
         return s
 
@@ -211,6 +279,7 @@ class TestReplayCoverage(unittest.TestCase):
             self.snap(two, mutually_exclusive=None),                            # unverified
             self.snap(two, strike_step=None, series_ticker="KXUNKNOWN"),        # unverified: no step
             self.snap(two, strike_step=None, series_ticker="KXINX"),            # table step 0.0001 -> verified
+            self.snap(two, strike_step_basis=None),                             # step 1, no basis, no table -> unverified
         ]
         path = os.path.join(self.tmpdir, "cov.jsonl")
         with open(path, "w") as f:
@@ -219,12 +288,53 @@ class TestReplayCoverage(unittest.TestCase):
         cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
         harness = ReplayHarness(replay_file_path=path, config=cfg)
         summary = harness.run()
-        self.assertEqual(summary["coverage_skipped"], {GAP: 1, OVERLAP: 1, UNVERIFIED: 3})
+        self.assertEqual(summary["coverage_skipped"], {GAP: 1, OVERLAP: 1, UNVERIFIED: 4})
         self.assertEqual(summary["total_trades_executed"], 2)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             harness.print_report()
-        self.assertIn("Coverage Skipped:        gap 1, overlap 1, unverified 3", out.getvalue())
+        self.assertIn("Coverage Skipped:        gap 1, overlap 1, unverified 4", out.getvalue())
+
+    def test_assumed_snapshots_solved_and_reported_separately(self):
+        """
+        Two verified and three assumed snapshots of one identical book (YES asks 0.40 + 0.40),
+        so every trade has the same PnL p. This checks the split, not the amount: the
+        verified tier must total 2p, the assumed tier 3p, and the overall total 5p.
+        """
+        two = [mkt("A", "less", cap=50), mkt("B", "greater_or_equal", floor=50)]
+        snaps = [
+            self.snap(two),                                                            # verified (rules)
+            self.snap(two, strike_step_basis="history"),                              # assumed
+            self.snap(two, strike_step=None, strike_step_basis=None, series_ticker="KXHIGHNY"),  # table: assumed
+            self.snap(two),                                                            # verified
+            self.snap(two, strike_step_basis=None, series_ticker="KXHIGHNY"),         # saved 1 = table 1 -> history
+        ]
+        path = os.path.join(self.tmpdir, "tiers.jsonl")
+        with open(path, "w") as f:
+            for s in snaps:
+                f.write(json.dumps(s) + "\n")
+        cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0)
+        harness = ReplayHarness(replay_file_path=path, config=cfg)
+        summary = harness.run()
+        v, a = summary["by_coverage"]["verified"], summary["by_coverage"]["assumed"]
+        self.assertEqual((v["snapshots"], v["trades"]), (2, 2))
+        self.assertEqual((a["snapshots"], a["trades"]), (3, 3))
+        per_trade = v["net_pnl"] / 2
+        self.assertGreater(per_trade, 0)
+        self.assertAlmostEqual(a["net_pnl"], 3 * per_trade, places=4)
+        self.assertAlmostEqual(summary["cumulative_pnl"], v["net_pnl"] + a["net_pnl"], places=4)
+        self.assertEqual(summary["coverage_skipped"], {GAP: 0, OVERLAP: 0, UNVERIFIED: 0})
+        self.assertEqual([t["coverage_status"] for t in summary["trade_records"]],
+                         [VERIFIED, ASSUMED, ASSUMED, VERIFIED, ASSUMED])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            harness.print_report()
+        text = out.getvalue()
+        self.assertIn("Solved Snapshots:        verified 2, assumed 3", text)
+        self.assertIn("Verified: 2 trades", text)
+        self.assertIn("Assumed:  3 trades", text)
+        self.assertIn(f"net PnL ${a['net_pnl']:,.2f}", text)
+        self.assertIn("CONDITIONAL: whole-degree settlement assumed from history; not risk-free", text)
 
 
 # ------------------------------------------------------------------------------
@@ -281,6 +391,18 @@ class TestLiveCoverage(unittest.TestCase):
         text = scan(LiveMockClient([ev]))
         self.assertIn("[Coverage]: verified", text)
         self.assertIn("LIVE ARBITRAGE FOUND", text)  # YES asks 0.15 + 0.15 plus fees, well under 1
+
+    def test_assumed_event_is_conditional_not_arbitrage(self):
+        # KXHIGHNY shape: whole-degree step from history -> assumed, solved, labelled CONDITIONAL.
+        ev = {"event_ticker": "KXHIGHNY-TEST", "series_ticker": "KXHIGHNY", "title": "NYC high",
+              "mutually_exclusive": True, "markets": HIGHNY}
+        text = scan(LiveMockClient([ev]))
+        self.assertIn("[Coverage]: assumed", text)
+        self.assertIn("CONDITIONAL: whole-degree settlement assumed from history", text)
+        self.assertIn("Conditional Net", text)  # 6 YES asks at 0.15 plus fees: well under 1
+        self.assertNotIn("ARBITRAGE", text.upper())
+        self.assertNotIn("RISK-FREE", text.upper())
+        self.assertNotIn("Net Profit", text)
 
     def test_failed_book_fetch_skips_event(self):
         ev = {"event_ticker": "KXINX-TEST", "series_ticker": "KXINX", "title": "S&P", "mutually_exclusive": True,

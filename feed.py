@@ -16,7 +16,15 @@ from book import OrderBook
 from solver import solve_combinatorial_arbitrage
 from backtest import BacktestConfig, simulate_execution
 from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
-from coverage import STATUSES, VERIFIED, check_coverage, load_allowlist, strike_step_for_series
+from coverage import (
+    SOLVABLE_STATUSES,
+    STATUSES,
+    check_coverage,
+    load_allowlist,
+    resolve_snapshot_step,
+    strike_step_basis_for_series,
+    strike_step_for_series,
+)
 
 
 class KalshiHTTPError(RuntimeError):
@@ -416,6 +424,7 @@ def capture_event_snapshot(
         "event_title": (event or {}).get("title"),
         "mutually_exclusive": (event or {}).get("mutually_exclusive"),
         "strike_step": _step_as_number(strike_step_for_series((event or {}).get("series_ticker"))),
+        "strike_step_basis": strike_step_basis_for_series((event or {}).get("series_ticker")),
         "fee_type": (fee_settings or {}).get("fee_type"),
         "fee_multiplier": (fee_settings or {}).get("fee_multiplier"),
         "fee_source": (fee_settings or {}).get("fee_source", "unavailable"),
@@ -623,6 +632,7 @@ class ReplayTradeRecord:
     aroc: float
     survival_prob: float
     state_prices: List[float]
+    coverage_status: str = "verified"
 
 
 class ReplayHarness:
@@ -646,8 +656,10 @@ class ReplayHarness:
         self.incomplete_snapshots_skipped: int = 0
         self.unsupported_fee_type_skipped: int = 0
         self.malformed_lines_skipped: int = 0
-        self.coverage_skipped: Dict[str, int] = {s: 0 for s in STATUSES if s != VERIFIED}
+        self.coverage_skipped: Dict[str, int] = {s: 0 for s in STATUSES if s not in SOLVABLE_STATUSES}
         self.coverage_reasons: Dict[str, str] = {}
+        self.coverage_solved: Dict[str, int] = {s: 0 for s in SOLVABLE_STATUSES}
+        self.assumptions: Set[str] = set()
         self.opportunities_detected: int = 0
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
@@ -658,8 +670,11 @@ class ReplayHarness:
         Replays each snapshot in the dataset file, in order. Never calls the network.
         Malformed lines (e.g. cut off by an interrupted write) are skipped and counted.
         The YES basket is only solved when coverage.check_coverage says the snapshot's
-        markets are verified to cover every result (saved strike_step, else the step
-        table); snapshots with any other status are skipped and counted per status.
+        brackets tile every result: "verified" (step basis rules, or allowlisted) or
+        "assumed" (step basis history). The step and basis come from
+        coverage.resolve_snapshot_step. Verified and assumed snapshots, trades and P&L
+        are reported separately; snapshots with any other status are skipped and
+        counted per status.
 
         Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
@@ -671,8 +686,10 @@ class ReplayHarness:
         self.incomplete_snapshots_skipped = 0
         self.unsupported_fee_type_skipped = 0
         self.malformed_lines_skipped = 0
-        self.coverage_skipped = {s: 0 for s in STATUSES if s != VERIFIED}
+        self.coverage_skipped = {s: 0 for s in STATUSES if s not in SOLVABLE_STATUSES}
         self.coverage_reasons = {}
+        self.coverage_solved = {s: 0 for s in SOLVABLE_STATUSES}
+        self.assumptions = set()
         self.opportunities_detected = 0
         self.sources = set()
         allowlist = load_allowlist()
@@ -712,20 +729,24 @@ class ReplayHarness:
                 )
 
                 # Only a basket that provably covers every result is an arbitrage.
-                step = snapshot.get("strike_step")
-                if step is None:
-                    step = strike_step_for_series(snapshot.get("series_ticker"))
+                step, basis, assumption = resolve_snapshot_step(snapshot)
                 coverage = check_coverage(
                     snapshot.get("event_ticker"),
                     snapshot.get("mutually_exclusive"),
                     snapshot.get("markets", []),
                     step,
                     allowlist,
+                    step_basis=basis,
+                    assumption=assumption,
                 )
-                if not coverage.verified:
+                if not coverage.solvable:
                     self.coverage_skipped[coverage.status] += 1
                     self.coverage_reasons.setdefault(coverage.status, coverage.reason)
                     continue
+                self.coverage_solved[coverage.status] += 1
+                if coverage.assumed:
+                    self.coverage_reasons.setdefault(coverage.status, coverage.reason)
+                    self.assumptions.add(coverage.conditional_label)
                 ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
@@ -763,6 +784,7 @@ class ReplayHarness:
                             aroc=sim["aroc"],
                             survival_prob=sim["survival_prob"],
                             state_prices=sim.get("state_prices", []),
+                            coverage_status=coverage.status,
                         )
                     )
 
@@ -783,6 +805,16 @@ class ReplayHarness:
             else 0.0
         )
 
+        by_coverage: Dict[str, Dict[str, Any]] = {}
+        for status in SOLVABLE_STATUSES:
+            trades = [t for t in self.trade_log if t.coverage_status == status]
+            by_coverage[status] = {
+                "snapshots": self.coverage_solved.get(status, 0),
+                "trades": len(trades),
+                "net_pnl": round(sum(t.net_pnl for t in trades), 4),
+                "capital_deployed": round(sum(t.capital_deployed for t in trades), 4),
+            }
+
         return {
             "total_snapshots": self.total_snapshots_processed,
             "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
@@ -790,6 +822,8 @@ class ReplayHarness:
             "malformed_lines_skipped": self.malformed_lines_skipped,
             "coverage_skipped": dict(self.coverage_skipped),
             "coverage_reasons": dict(self.coverage_reasons),
+            "by_coverage": by_coverage,
+            "assumptions": sorted(self.assumptions),
             "fee_notes": sorted(self.fee_notes),
             "fee_multipliers_used": sorted(self.fee_multipliers_used),
             "source_label": self.source_label,
@@ -823,6 +857,11 @@ class ReplayHarness:
             "  Coverage Skipped:        "
             + ", ".join(f"{status} {skipped[status]}" for status in ("gap", "overlap", "unverified"))
         )
+        by_cov = summary["by_coverage"]
+        print(
+            "  Solved Snapshots:        "
+            f"verified {by_cov['verified']['snapshots']}, assumed {by_cov['assumed']['snapshots']}"
+        )
         for status, reason in sorted(summary["coverage_reasons"].items()):
             print(f"    first {status} reason: {reason}")
         multipliers = ", ".join(f"{m:g}" for m in summary["fee_multipliers_used"]) or "n/a"
@@ -833,20 +872,25 @@ class ReplayHarness:
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")
         print(f"  Total Capital Deployed:  ${summary['total_capital_deployed']:,.2f}")
-        print(f"  Cumulative Net PnL:      ${summary['cumulative_pnl']:,.2f}")
+        v, a = by_cov["verified"], by_cov["assumed"]
+        print(f"  Verified: {v['trades']} trades, ${v['capital_deployed']:,.2f} deployed, net PnL ${v['net_pnl']:,.2f}")
+        print(f"  Assumed:  {a['trades']} trades, ${a['capital_deployed']:,.2f} deployed, net PnL ${a['net_pnl']:,.2f}")
+        for label in summary["assumptions"]:
+            print(f"    ({label}; not risk-free)")
         print(f"  Average Realized AROC:   {summary['average_aroc']:.2f}x (Annualized)")
         print("-" * 76)
 
         if self.trade_log:
-            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'AROC':>8}")
-            print("  " + "-" * 68)
+            print(f"  {'Timestamp':<20} | {'Deployed':>10} | {'Payout':>10} | {'Net PnL':>10} | {'AROC':>8} | Coverage")
+            print("  " + "-" * 79)
             for t in self.trade_log[:10]:
                 print(
                     f"  {t.iso_time:<20} | "
                     f"${t.capital_deployed:>9.2f} | "
                     f"${t.guaranteed_payout:>9.2f} | "
                     f"${t.net_pnl:>9.2f} | "
-                    f"{t.aroc:>7.2f}x"
+                    f"{t.aroc:>7.2f}x | "
+                    f"{t.coverage_status}"
                 )
             if len(self.trade_log) > 10:
                 print(f"  ... [{len(self.trade_log) - 10} additional trades logged]")

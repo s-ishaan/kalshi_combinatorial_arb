@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-84%2F84%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-95%2F95%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -64,18 +64,29 @@ $$\text{Payoff}(\text{YES}) + \text{Payoff}(\text{NO}) \equiv \$1.00$$
 On Kalshi, resting limit orders are held entirely as bids. A resting bid to buy NO at price $p_{\text{no}}$ with quantity $q$ is equivalent to an offer to sell YES at:
 $$p_{\text{yes}}^{\text{synthetic}} = 1.00 - p_{\text{no}}$$
 
-**Mutually exclusive is not exhaustive.** Kalshi's `mutually_exclusive` flag means *at most* one of an event's markets resolves YES. It does not promise that one of them *will*: "Who will the next Pope be?" with 7 candidate markets is mutually exclusive, but if anyone else is chosen every market resolves NO and a basket of all 7 YES contracts pays $0. A YES basket is only an arbitrage when the markets are also **collectively exhaustive**. `coverage.py` checks this and gives each event one of four statuses:
+**Mutually exclusive is not exhaustive.** Kalshi's `mutually_exclusive` flag means *at most* one of an event's markets resolves YES. It does not promise that one of them *will*: "Who will the next Pope be?" with 7 candidate markets is mutually exclusive, but if anyone else is chosen every market resolves NO and a basket of all 7 YES contracts pays $0. A YES basket is only an arbitrage when the markets are also **collectively exhaustive**. `coverage.py` checks this and gives each event one of five statuses:
 
 | Status | Meaning |
 |---|---|
-| `verified` | `mutually_exclusive` is true **and** either the numeric strikes tile the whole line on the series' known settlement step, or the event is allowlisted in `data/coverage_allowlist.json` with exactly its current market tickers. |
+| `verified` | `mutually_exclusive` is true **and** either the numeric strikes tile the whole line on the series' settlement step and that step's basis is `rules`, or the event is allowlisted in `data/coverage_allowlist.json` with exactly its current market tickers. |
+| `assumed` | As `verified`, but the step's basis is `history`: the brackets tile the line only if settlement really falls on that step, which past settlements suggest but the rules don't state. Any result is conditional. |
 | `gap` | Numeric strikes on a known step leave some values uncovered (including a missing open lower or upper end). |
 | `overlap` | Numeric strikes on a known step cover some value twice. |
-| `unverified` | Anything else: `mutually_exclusive` false or missing, a series whose step is not in the table, custom/functional/structured/missing strike types, strikes off the step grid, or an allowlist entry whose markets differ. |
+| `unverified` | Anything else: `mutually_exclusive` false or missing, a series whose step is not in the table or has no known basis, custom/functional/structured/missing strike types, strikes off the step grid, or an allowlist entry whose markets differ. |
 
-Strike semantics, all inclusive on a grid of `step`: `less` covers up to cap − step, `less_or_equal` up to cap, `between` floor to cap, `greater` from floor + step, `greater_or_equal` from floor. The step comes from a per-series table that is never inferred from the strikes; each entry is checked against the series' contract rules. Today only `KXINX` (step 0.0001) is in it. `KXHIGHNY` is left out because its rules don't confirm whole-degree settlement. The allowlist ships empty.
+Strike semantics, all inclusive on a grid of `step`: `less` covers up to cap − step, `less_or_equal` up to cap, `between` floor to cap, `greater` from floor + step, `greater_or_equal` from floor. The step comes from a per-series table that is never inferred from the strikes. Each entry has a **basis**, one of three levels of evidence:
 
-Replay and the live scanner only solve the YES basket for `verified` events. **"Risk-free" in this README and in the program's output applies only to verified events.** (The FOMC benchmark's in-code book is the one exception, because its three outcomes are exhaustive by construction: a cut of 50 bps or more, a 25 bps cut, or a pause/hike.)
+| Basis | Meaning | Status when the brackets tile |
+|---|---|---|
+| `rules` | The series' contract rules state the step. `KXINX`: step 0.0001 ("consecutive increments of 0.0001", "between" inclusive). | `verified` |
+| `history` | The rules don't state it; it is inferred from past settlements. Evidence, not a rule. `KXHIGHNY`: step 1. Its rules say resolution uses "the full precision reported by the Source Agency" (The Weather Company), but all 130 settled events from 2026-08-14 to 2026-12-21 settled on a whole degree with exactly one YES market (checked 2026-12-22). | `assumed` |
+| unknown | Not in the table, or a saved step whose basis can't be established. | `unverified` |
+
+The allowlist ships empty.
+
+Replay and the live scanner solve the YES basket for `verified` and `assumed` events only. Replay reports their snapshots, trades and P&L separately, and the live scanner labels any assumed result `CONDITIONAL: whole-degree settlement assumed from history`, never "arbitrage" or "risk-free". **"Risk-free" in this README and in the program's output applies only to verified events.** (The FOMC benchmark's in-code book is the one exception, because its three outcomes are exhaustive by construction: a cut of 50 bps or more, a 25 bps cut, or a pause/hike.)
+
+**Even verified coverage excludes exceptional settlement.** Coverage proves that every *reported value* lands in exactly one market. It does not cover settlement outside the normal path: for example, `KXHIGHNY`'s rules say that if no data is available, all markets resolve to the last fair price set by Kalshi, so the basket may not pay exactly $1.
 
 For an event with $M$ mutually exclusive and collectively exhaustive (coverage-verified) outcomes $m \in \{0, 1, \dots, M-1\}$, a risk-free arbitrage exists if a basket of 1 YES contract across all $M$ outcomes can be acquired for less than $\$1.00$ net of taker fees:
 $$\sum_{m=0}^{M-1} \min \left( p_{m, \text{ask}} + \text{fee}(p_{m, \text{ask}}) \right) < 1.00$$
@@ -128,7 +139,7 @@ $$q_k^{\text{effective}} = q_k \cdot P(\text{survival}) \cdot \kappa_{\text{queu
 kalshi/
 ├── book.py             # Canonical L2 Limit Order Book with synthetic contract mapping
 ├── fees.py             # Kalshi taker fee M*0.07*P*(1-P), order rounding, fee-setting resolution
-├── coverage.py         # Exhaustiveness check: verified / gap / overlap / unverified
+├── coverage.py         # Exhaustiveness check: verified / assumed / gap / overlap / unverified
 ├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
 ├── backtest.py         # Latency decay, queue haircut simulator & capacity curves
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
@@ -181,7 +192,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (84 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (95 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -217,26 +228,28 @@ python3 main.py --mode replay
   Incomplete Skipped:      0
   Unsupported Fee Type:    0 skipped
   Coverage Skipped:        gap 0, overlap 0, unverified 0
+  Solved Snapshots:        verified 25, assumed 0
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
   Opportunities Detected:  8
   Trades Executed:         8
   Execution Fill Rate:     68.04% (Avg Latency Survival)
   Total Capital Deployed:  $851.20
-  Cumulative Net PnL:      $26.51
+  Verified: 8 trades, $851.20 deployed, net PnL $26.51
+  Assumed:  0 trades, $0.00 deployed, net PnL $0.00
   Average Realized AROC:   10.70x (Annualized)
 ----------------------------------------------------------------------------
-  Timestamp            |   Deployed |     Payout |    Net PnL |     AROC
-  --------------------------------------------------------------------
-  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
-  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
-  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x
+  Timestamp            |   Deployed |     Payout |    Net PnL |     AROC | Coverage
+  -------------------------------------------------------------------------------
+  2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
+  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
+  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | verified
   ...
 ============================================================================
 ```
 
 #### B. Run Live Kalshi Scanner
-Pulls live mutually exclusive events directly from Kalshi's public exchange API, prints each event's coverage status and reason, and evaluates the YES basket only for `verified` events. It never prints a profit for the others. If any book fetch fails (after 2 retries), it prints the failure and skips the event:
+Pulls live mutually exclusive events directly from Kalshi's public exchange API, prints each event's coverage status and reason, and evaluates the YES basket only for `verified` and `assumed` events. Assumed results are labelled `CONDITIONAL: whole-degree settlement assumed from history`; it never prints a profit for the other statuses. If any book fetch fails (after 2 retries), it prints the failure and skips the event:
 ```bash
 python3 main.py --mode live
 # or: make live
@@ -252,7 +265,7 @@ The books in a snapshot are fetched one after another, not atomically; each mark
 ```bash
 python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-23.jsonl
 ```
-Each snapshot also saves `strike_step` (from the step table; null if unknown) and each market's Kalshi `status`. Replay uses the saved step, or the table if it is missing, and counts snapshots skipped for each non-verified coverage status. Recordings of a series not in the step table (for example `KXHIGHNY` today) replay with every snapshot `unverified`.
+Each snapshot also saves `strike_step` and `strike_step_basis` (from the step table; null if unknown) and each market's Kalshi `status`. In replay, a saved step and basis are used as saved; a saved step with no basis takes the table's basis if the table's step for that series matches, and is otherwise `unverified`; with no saved step, the table supplies both. Snapshots skipped for gap, overlap or unverified are counted per status. `KXHIGHNY` recordings replay as `assumed`.
 
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
@@ -289,7 +302,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 84 unit tests verify:
+All 95 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
@@ -300,7 +313,7 @@ All 84 unit tests verify:
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
 * Cut-off last lines repaired before appending; replay and source labelling skip malformed lines.
 * Replay skipping of incomplete snapshots and source-based replay headings.
-* Coverage: full tilings, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status; the live scanner refuses unverified events (a 7-candidate event shows no profit) and skips events with a failed book fetch.
+* Coverage: full tilings, `assumed` for a history-basis step (gaps and overlaps still reported as such), a missing or unknown basis, gaps, overlaps, missing lower/upper ends, unknown step, off-grid and custom strikes, `mutually_exclusive` false or missing, allowlist match and mismatch; replay counts per status and reports verified and assumed snapshots, trades and P&L separately; the live scanner labels assumed results CONDITIONAL; the live scanner refuses unverified events (a 7-candidate event shows no profit) and skips events with a failed book fetch.
 
 ---
 

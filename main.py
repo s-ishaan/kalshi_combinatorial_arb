@@ -24,7 +24,7 @@ from feed import (
     fetch_fee_settings,
     _fetch_with_retry,
 )
-from coverage import check_coverage, load_allowlist, strike_step_for_series
+from coverage import check_coverage, load_allowlist, step_entry_for_series
 from fees import effective_fee_settings, is_supported_fee_type
 
 
@@ -213,18 +213,24 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             + (f" [error: {fee['fee_error']}]" if fee.get("fee_error") else "")
         )
 
+        step_entry = step_entry_for_series(e.get("series_ticker"))
         coverage = check_coverage(
             ticker,
             e.get("mutually_exclusive"),
             markets,
-            strike_step_for_series(e.get("series_ticker")),
+            step_entry.step if step_entry else None,
             allowlist,
+            step_basis=step_entry.basis if step_entry else None,
+            assumption=step_entry.assumption if step_entry else "",
         )
         print(f"    [Coverage]: {coverage.status} - {coverage.reason}")
-        if not coverage.verified:
+        if not coverage.solvable:
             print("    YES basket not evaluated: outcomes not proven to cover every result (no profit shown).")
             print("-" * 76)
             continue
+        if coverage.assumed:
+            # Assumed events may be solved, but no result is an arbitrage or risk-free.
+            print(f"    {coverage.conditional_label}")
 
         # Build canonical book; any failed book fetch skips the event.
         book = OrderBook(num_outcomes=len(markets))
@@ -260,7 +266,13 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
                 fee_type=fee_type,
                 days_to_expiry=7.0,
             )
-            if res["arbitrage_found"]:
+            if res["arbitrage_found"] and coverage.assumed:
+                print(f"    *** {coverage.conditional_label} ***")
+                print(
+                    f"    Basket Payout (if the assumption holds): ${res['guaranteed_payout']:,.2f} | "
+                    f"Cost: ${res['total_cost']:,.2f} | Conditional Net: ${res['net_profit']:,.2f}"
+                )
+            elif res["arbitrage_found"]:
                 print(f"    *** LIVE ARBITRAGE FOUND! ***")
                 print(f"    Gross Payout: ${res['guaranteed_payout']:,.2f} | Cost: ${res['total_cost']:,.2f} | Net Profit: ${res['net_profit']:,.2f}")
             else:
@@ -270,7 +282,7 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
                 )
                 print(f"    Top-of-Book Implied Sum: ${top_sum:.4f} (No discount currently)")
         else:
-            print("    [Info]: Incomplete outcome coverage; risk-free basket unavailable.")
+            print("    [Info]: Some outcomes have no resting asks; basket unavailable.")
         print("-" * 76)
 
 
