@@ -135,7 +135,7 @@ class KalshiPublicClient:
 
 def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str, Any]) -> int:
     """
-    Parses a Kalshi order book payload and converts resting orders into canonical YES ask liquidity.
+    Parses a Kalshi order book payload into the book's YES asks and NO asks.
 
     Kalshi Market Microstructure Identity:
       Kalshi's internal matching engine stores resting limit orders as bids.
@@ -143,9 +143,12 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
         equivalent to an ASK to sell YES at (1.00 - p_no) with quantity q.
       - Therefore, any combinatorial basket buyer purchasing YES contracts across outcomes
         executes against resting NO bids (no_dollars) in Kalshi's book.
+      - Likewise a resting YES bid at p (yes_dollars) is a NO ask at (1.00 - p), which a
+        NO-basket buyer takes. These go to book.get_no_asks(), never to the YES asks.
 
     Returns:
-        Number of valid price levels added to the canonical book for this outcome.
+        Number of valid YES-ask price levels added for this outcome (NO-ask levels from
+        YES bids are added to the book but not counted).
     """
     levels_added = 0
     raw_ob = ob_json.get("orderbook", ob_json)
@@ -162,6 +165,16 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
                     book.add_synthetic_no_bid(outcome_idx, p_no, qty)
                     levels_added += 1
             except (ValueError, IndexError):
+                continue
+
+        # Resting YES bids -> Synthetic NO asks @ (1.00 - p_yes)
+        for level in fp.get("yes_dollars", []) or []:
+            try:
+                p_yes = float(level[0])
+                qty = float(level[1])
+                if 0.0 < p_yes < 1.0 and qty > 0:
+                    book.add_yes_bid(outcome_idx, p_yes, qty)
+            except (ValueError, IndexError, TypeError):
                 continue
 
         # Resting YES asks (if exchange provides explicit YES ask tiers)
@@ -185,6 +198,15 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
                     book.add_synthetic_no_bid(outcome_idx, p_no, qty)
                     levels_added += 1
             except (ValueError, IndexError):
+                continue
+
+        for level in raw_ob.get("yes", []) or []:
+            try:
+                p_yes = float(level[0]) / 100.0
+                qty = float(level[1])
+                if 0.0 < p_yes < 1.0 and qty > 0:
+                    book.add_yes_bid(outcome_idx, p_yes, qty)
+            except (ValueError, IndexError, TypeError):
                 continue
 
         for level in raw_ob.get("yes_asks", []):

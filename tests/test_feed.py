@@ -37,6 +37,9 @@ class TestFeed(unittest.TestCase):
         # 1.0 - 0.60 = 0.40
         self.assertAlmostEqual(asks[1].price, 0.40, places=4)
         self.assertEqual(asks[1].quantity, 100.0)
+        # The YES bid 0.30 x 20 becomes a NO ask at 0.70, kept apart from the YES asks.
+        no = book.get_no_asks()
+        self.assertEqual([(l.outcome_idx, l.price, l.quantity) for l in no], [(0, 0.7, 20.0)])
 
     def test_replay_harness_execution(self):
         """Test ReplayHarness execution over a temporary JSONL replay fixture."""

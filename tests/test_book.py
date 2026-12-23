@@ -73,9 +73,23 @@ class TestOrderBook(unittest.TestCase):
         with self.assertRaises(ValueError):
             book.add_direct_yes_ask(outcome_idx=0, price=0.50, quantity=-5.0)
 
-        # Unsupported contract side (e.g., YES BID)
+
+    def test_yes_bids_become_no_asks_kept_separate(self):
+        book = OrderBook(num_outcomes=2)
+        book.add_synthetic_no_bid(0, 0.60, 100.0)       # YES ask 0.40
+        before = book.get_canonical_asks()
+        book.add_yes_bid(0, 0.35, 50.0)                  # NO ask 0.65 x 50
+        book.add_yes_bid(0, 0.35, 25.0)                  # aggregates
+        book.add_order(1, ContractType.YES, Side.BID, 0.10, 10.0)  # NO ask 0.90
+        book.add_order(1, ContractType.NO, Side.ASK, 0.88, 5.0)    # direct NO ask
+        # YES asks are unchanged by YES bids.
+        self.assertEqual(book.get_canonical_asks(), before)
+        no = [(l.outcome_idx, l.price, l.quantity) for l in book.get_no_asks()]
+        self.assertEqual(no, [(0, 0.65, 75.0), (1, 0.88, 5.0), (1, 0.9, 10.0)])
+        # A NO bid adds no NO ask.
+        self.assertEqual(OrderBook(1).get_no_asks(), [])
         with self.assertRaises(ValueError):
-            book.add_order(0, ContractType.YES, Side.BID, 0.50, 10.0)
+            book.add_yes_bid(0, 1.0, 10.0)
 
 
 if __name__ == "__main__":
