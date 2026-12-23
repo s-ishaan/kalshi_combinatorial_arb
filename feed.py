@@ -12,9 +12,9 @@ import time
 import urllib.request
 import urllib.error
 
-from book import OrderBook
+from book import BookLevel, OrderBook
 from solver import NO_BASKET, YES_BASKET, solve_combinatorial_arbitrage
-from backtest import BacktestConfig, simulate_execution, top_of_book_edge
+from backtest import BacktestConfig, effective_fill_factor, simulate_execution, top_of_book_edge
 from fees import effective_fee_settings, is_supported_fee_type, resolve_fee_settings
 from coverage import (
     SOLVABLE_STATUSES,
@@ -693,6 +693,13 @@ class ReplayHarness:
     Replays a sequence of L2 market snapshots from a JSONL file (e.g. the synthetic
     fixture, or a file written by record_event_snapshots), solves for combinatorial arbitrage,
     and applies execution realism (queue priority haircuts & latency decay).
+
+    Session accounting (all reset at the start of run()):
+      - Used depth is tracked per (market ticker, basket, price), so the same resting
+        liquidity is never bought twice: an unchanged book offers nothing new, and only
+        quantity added since the last trade is available.
+      - capital_cap is one limit for the whole session, shared by both baskets.
+        Capital stays locked until the replay ends.
     """
     def __init__(
         self,
@@ -719,6 +726,9 @@ class ReplayHarness:
         self.sources: Set[Optional[str]] = set()
         self.fee_notes: Set[str] = set()
         self.fee_multipliers_used: Set[float] = set()
+        # (basket) -> {(market ticker, price): used contracts}; see run().
+        self.used_depth: Dict[str, Dict[Tuple[str, float], float]] = {YES_BASKET: {}, NO_BASKET: {}}
+        self.capital_deployed_so_far: float = 0.0
 
     def run(self) -> Dict[str, Any]:
         """
@@ -735,9 +745,23 @@ class ReplayHarness:
         The NO basket is evaluated on every usable snapshot where mutually_exclusive is
         true and coverage is not "overlap" (see no_basket_allowed), whatever its YES
         coverage. Both baskets can trade on the same snapshot: they take different
-        liquidity (YES asks come from NO bids, NO asks from YES bids), and each gets the
-        full capital_cap. Trades are reported as YES-verified, YES-assumed and NO, and so
-        is each set's best top-of-book edge (backtest.top_of_book_edge).
+        liquidity (YES asks come from NO bids, NO asks from YES bids). Trades are
+        reported as YES-verified, YES-assumed and NO, and so is each set's best
+        top-of-book edge (backtest.top_of_book_edge).
+
+        Liquidity: for each basket evaluated on a snapshot, before solving, every
+        tracked level is reconciled with the displayed book:
+            used      = min(used, displayed quantity)
+            used      = 0 if the level is no longer displayed
+            available = displayed - used
+        After a trade, (contracts taken / effective fill factor) is added to used: the
+        haircut treats the rest of that depth as lost to competitors, so it does not
+        come back on the next snapshot. A snapshot skipped for a basket leaves that
+        basket's state alone.
+
+        Capital: capital_cap (None = unlimited) is a session limit shared by both
+        baskets; each solve gets remaining = max(0, cap - deployed so far), YES first,
+        then NO. Order rounding may exceed it by at most $0.01 per outcome.
 
         Fees come from each snapshot's saved fee_type and fee_multiplier (config's own
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
@@ -765,6 +789,9 @@ class ReplayHarness:
         allowlist = load_allowlist()
         self.fee_notes = set()
         self.fee_multipliers_used = set()
+        self.used_depth = {YES_BASKET: {}, NO_BASKET: {}}
+        self.capital_deployed_so_far = 0.0
+        fill_factor = effective_fill_factor(self.config)
 
         with open(self.replay_file_path, "r", encoding="utf-8") as f:
             for line_idx, line in enumerate(f):
@@ -847,6 +874,7 @@ class ReplayHarness:
                 if no_ok:
                     baskets.append((NO_BASKET, book.get_no_asks()))
 
+                tickers = [m.get("ticker") or f"#{i}" for i, m in enumerate(markets)]
                 for basket, levels in baskets:
                     set_name = basket_set(basket, coverage.status)
                     self._record_edge(
@@ -855,19 +883,31 @@ class ReplayHarness:
                         ts,
                         iso_time,
                     )
-                    if not levels:
+
+                    # Reconcile used depth with the displayed book; offer only the rest.
+                    available, keys, displayed = self._available_levels(basket, levels, tickers)
+                    if not available:
                         continue
+                    remaining = (
+                        None if self.capital_cap is None
+                        else max(0.0, self.capital_cap - self.capital_deployed_so_far)
+                    )
 
                     # Run realistic simulated execution with latency and queue haircut
                     sim = simulate_execution(
-                        levels=levels,
+                        levels=available,
                         num_outcomes=num_outcomes,
                         config=snapshot_config,
-                        capital_cap=self.capital_cap,
+                        capital_cap=remaining,
                         basket=basket,
                     )
 
                     if sim["executed"] and sim["net_pnl"] > 1e-4:
+                        used = self.used_depth[basket]
+                        for key, taken in zip(keys, sim["allocations"]):
+                            if taken > 0 and fill_factor > 0:
+                                used[key] = min(displayed[key], used.get(key, 0.0) + taken / fill_factor)
+                        self.capital_deployed_so_far += sim["capital_deployed"]
                         self.opportunities_detected += 1
                         self.trade_log.append(
                             ReplayTradeRecord(
@@ -885,6 +925,33 @@ class ReplayHarness:
                         )
 
         return self.get_summary()
+
+    def _available_levels(
+        self, basket: str, levels: List[BookLevel], tickers: List[str]
+    ) -> Tuple[List[BookLevel], List[Tuple[str, float]], Dict[Tuple[str, float], float]]:
+        """
+        Reconciles this basket's used depth with the displayed levels and returns
+        (available levels, their (ticker, price) keys, displayed quantity per key).
+        """
+        displayed: Dict[Tuple[str, float], float] = {}
+        for lvl in levels:
+            key = (tickers[lvl.outcome_idx], lvl.price)
+            displayed[key] = displayed.get(key, 0.0) + lvl.quantity
+        # used = min(used, displayed); used = 0 (dropped) if no longer displayed
+        self.used_depth[basket] = {
+            key: min(used, displayed[key])
+            for key, used in self.used_depth[basket].items()
+            if key in displayed
+        }
+        used = self.used_depth[basket]
+        available, keys = [], []
+        for lvl in levels:
+            key = (tickers[lvl.outcome_idx], lvl.price)
+            qty = round(lvl.quantity - used.get(key, 0.0), 6)
+            if qty > 1e-6:
+                available.append(BookLevel(lvl.outcome_idx, lvl.price, qty))
+                keys.append(key)
+        return available, keys, displayed
 
     def _record_edge(self, set_name: str, edge: Optional[float], ts: float, iso_time: str) -> None:
         if edge is None:

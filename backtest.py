@@ -35,6 +35,11 @@ class BacktestConfig:
             raise ValueError(f"days_to_expiry must be positive, got {self.days_to_expiry}")
 
 
+def effective_fill_factor(config: BacktestConfig) -> float:
+    """Share of displayed depth we expect to fill: 0.5 ** (latency / half-life) * queue_haircut."""
+    return (0.5 ** (config.latency_ms / config.half_life_ms)) * config.queue_haircut
+
+
 def simulate_execution(
     levels: List[BookLevel],
     num_outcomes: int,
@@ -57,7 +62,7 @@ def simulate_execution(
        book depth first, accurately modeling diminishing returns across book levels.
     """
     decay_factor = 0.5 ** (config.latency_ms / config.half_life_ms)
-    effective_factor = decay_factor * config.queue_haircut
+    effective_factor = effective_fill_factor(config)
 
     # Haircut applied strictly to volume depth, never price coordinates
     haircut_levels = [

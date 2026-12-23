@@ -264,8 +264,12 @@ class TestReplayCoverage(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def snap(self, markets, **extra):
+        # Each snapshot gets its own market tickers, so its book is fresh liquidity
+        # (replay never buys the same (ticker, price) depth twice).
+        self.n = getattr(self, "n", 0) + 1
         s = {"timestamp": 1.0, "event_ticker": "EV", "mutually_exclusive": True, "strike_step": 1,
-             "strike_step_basis": "rules", "markets": [dict(m, orderbook=BOOK) for m in markets]}
+             "strike_step_basis": "rules",
+             "markets": [dict(m, ticker=f"{m['ticker']}{self.n}", orderbook=BOOK) for m in markets]}
         s.update(extra)
         return s
 

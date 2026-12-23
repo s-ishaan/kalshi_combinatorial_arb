@@ -251,11 +251,11 @@ python3 main.py --mode replay
   NO Basket Snapshots:     evaluated 25; refused: overlap 0, not mutually exclusive 0
   Fee Multiplier(s) Used:  1
   Fee Assumptions:         fee multiplier: assumed 1.0; fee type: assumed quadratic
-  Opportunities Detected:  8
-  Trades Executed:         8
+  Opportunities Detected:  2
+  Trades Executed:         2
   Execution Fill Rate:     68.04% (Avg Latency Survival)
-  Total Capital Deployed:  $851.20
-  YES verified: 8 trades, $851.20 deployed, net PnL $26.51
+  Total Capital Deployed:  $212.80
+  YES verified: 2 trades, $212.80 deployed, net PnL $6.63
   YES assumed:  0 trades, $0.00 deployed, net PnL $0.00
   NO basket:    0 trades, $0.00 deployed, net PnL $0.00
     (NO basket: relies on at most one YES)
@@ -268,9 +268,7 @@ python3 main.py --mode replay
   Timestamp            |   Deployed |     Payout |    Net PnL |     AROC | Basket
   ------------------------------------------------------------------------------------
   2024-10-30 15:05:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
-  2024-10-30 15:06:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
-  2024-10-30 15:07:00  | $   122.51 | $   127.57 | $     5.06 |   15.09x | YES verified
-  ...
+  2024-10-30 15:15:00  | $    90.29 | $    91.85 | $     1.56 |    6.32x | YES verified
 ============================================================================
 ```
 
@@ -293,7 +291,9 @@ python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-2
 ```
 Each snapshot also saves `strike_step` and `strike_step_basis` (from the step table; null if unknown) and each market's Kalshi `status`. In replay, a saved step and basis are used as saved; a saved step with no basis takes the table's basis if the table's step for that series matches, and is otherwise `unverified`; with no saved step, the table supplies both. Snapshots skipped for gap, overlap or unverified are counted per status; these counters describe YES-basket eligibility only. `KXHIGHNY` recordings replay as `assumed`.
 
-Replay evaluates both baskets on every usable snapshot: the YES basket where coverage is verified or assumed, and the NO basket where `mutually_exclusive` is true and coverage is not `overlap`. The two take different liquidity (YES asks come from NO bids, NO asks from YES bids), so both can trade on one snapshot, each against the full capital cap. Trades record their basket, and the report shows YES-verified, YES-assumed and NO trades and P&L separately, plus each set's best top-of-book edge per $1 set after unrounded fees, its timestamp, and the number of snapshots where it was positive. The YES edge is $1 - \sum (\text{ask} + \text{fee})$, defined only when every outcome has an ask. The NO edge is $\sum (b - \text{fee}) - 1$ over outcomes whose best YES bid $b$ exceeds its fee, defined only when at least two do.
+Replay evaluates both baskets on every usable snapshot: the YES basket where coverage is verified or assumed, and the NO basket where `mutually_exclusive` is true and coverage is not `overlap`. The two take different liquidity (YES asks come from NO bids, NO asks from YES bids), so both can trade on one snapshot. Trades record their basket, and the report shows YES-verified, YES-assumed and NO trades and P&L separately, plus each set's best top-of-book edge per $1 set after unrounded fees, its timestamp, and the number of snapshots where it was positive. The YES edge is $1 - \sum (\text{ask} + \text{fee})$, defined only when every outcome has an ask. The NO edge is $\sum (b - \text{fee}) - 1$ over outcomes whose best YES bid $b$ exceeds its fee, defined only when at least two do.
+
+**Session accounting.** Replay never buys the same liquidity twice. It tracks used depth per (market ticker, basket, price): before each solve, `used = min(used, displayed)`, a level that is no longer displayed resets to 0, and only `displayed - used` is offered. So an unchanged book offers nothing new, and only quantity added since the last trade is available. After a trade, the contracts taken divided by the effective fill factor are marked used: the haircut treats the rest of that depth as lost to competitors. A snapshot skipped for a basket leaves its state alone. The capital cap (`$500` in `--mode replay`) is one limit for the whole session, shared by both baskets, YES first, then NO. Capital stays locked until the replay ends, so each solve gets `max(0, cap - deployed so far)`; order rounding can exceed it by at most $0.01 per outcome.
 
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 

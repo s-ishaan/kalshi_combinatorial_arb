@@ -253,6 +253,8 @@ class TestReplayNoBasket(unittest.TestCase):
         path = os.path.join(self.tmpdir, "no.jsonl")
         with open(path, "w") as f:
             for i, snap in enumerate(snaps):
+                # Own tickers per snapshot: each book is fresh liquidity.
+                snap = dict(snap, markets=[dict(m, ticker=f"{m['ticker']}{i}") for m in snap["markets"]])
                 f.write(json.dumps({"timestamp": 1000.0 + i, "event_ticker": "EV", "strike_step": 1,
                                     "strike_step_basis": "rules", **snap}) + "\n")
         cfg = BacktestConfig(latency_ms=0.0, half_life_ms=50.0, queue_haircut=1.0, days_to_expiry=1.0)

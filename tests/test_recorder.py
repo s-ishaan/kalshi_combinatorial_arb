@@ -302,7 +302,8 @@ class TestRecorder(unittest.TestCase):
         result = harness.run()
         self.assertEqual(result["malformed_lines_skipped"], 1)
         self.assertEqual(result["total_snapshots"], 2)
-        self.assertEqual(result["total_trades_executed"], 2)
+        # Both snapshots show the same mocked book; its depth is used by the first trade.
+        self.assertEqual(result["total_trades_executed"], 1)
         self.assertEqual(dataset_source_label(path), "KALSHI RECORDING")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -420,7 +421,9 @@ class TestRecorder(unittest.TestCase):
     def test_replay_missing_multiplier_assumes_one(self):
         path = self._write_snaps("missing.jsonl", [{}, {"fee_type": None, "fee_multiplier": None}])
         harness, summary = self._replay(path)
-        self.assertAlmostEqual(summary["cumulative_pnl"], 2 * 16.64, places=4)
+        # The second snapshot repeats the first's book, whose depth the first trade used.
+        self.assertAlmostEqual(summary["cumulative_pnl"], 16.64, places=4)
+        self.assertEqual(summary["total_trades_executed"], 1)
         self.assertEqual(summary["fee_notes"], ["fee multiplier: assumed 1.0", "fee type: assumed quadratic"])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
