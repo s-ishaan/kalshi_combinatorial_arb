@@ -223,6 +223,54 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
 
 
 # ------------------------------------------------------------------------------
+# Time to close
+# ------------------------------------------------------------------------------
+def parse_iso_utc(value: Any) -> Optional[float]:
+    """Parses an ISO-8601 time such as "2026-12-24T04:59:00Z" to a Unix timestamp; None if invalid."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def time_to_close(
+    markets: List[Dict[str, Any]], now_ts: float
+) -> Tuple[Optional[float], Optional[str], bool]:
+    """
+    Days from now_ts until the event's capital is released, from its markets' times.
+
+    Per market, expected_expiration_time is preferred over close_time when present
+    (capital is locked until settlement, not just until trading closes); the event uses
+    the latest such time among its markets. Returns (days, field used, past_close):
+      - days is None when no market has either time (callers assume a configured value);
+      - past_close is True when now_ts is at or after the latest close_time, or at or
+        after the chosen time (then days is <= 0 and the snapshot can't be traded).
+    """
+    expiries: List[Tuple[float, str]] = []
+    closes: List[float] = []
+    for m in markets or []:
+        close = parse_iso_utc(m.get("close_time"))
+        expected = parse_iso_utc(m.get("expected_expiration_time"))
+        if close is not None:
+            closes.append(close)
+        if expected is not None:
+            expiries.append((expected, "expected_expiration_time"))
+        elif close is not None:
+            expiries.append((close, "close_time"))
+    if not expiries:
+        return None, None, False
+    expiry, field = max(expiries)
+    days = (expiry - now_ts) / 86400.0
+    past_close = days <= 0 or (bool(closes) and now_ts >= max(closes))
+    return days, field, past_close
+
+
+# ------------------------------------------------------------------------------
 # Dataset source labels
 # ------------------------------------------------------------------------------
 SOURCE_LABELS = {
@@ -479,6 +527,8 @@ def capture_event_snapshot(
             "subtitle": m.get("yes_sub_title") or m.get("subtitle"),
             "fetched_at": fetched_at if ob is not None else None,
             "close_time": m.get("close_time"),
+            # When the market is expected to settle (capital is locked until then); null if absent.
+            "expected_expiration_time": m.get("expected_expiration_time"),
             "strike_type": m.get("strike_type"),
             "floor_strike": m.get("floor_strike"),
             "cap_strike": m.get("cap_strike"),
@@ -654,6 +704,7 @@ class ReplayTradeRecord:
     aroc: float
     survival_prob: float
     state_prices: List[float]
+    days_to_expiry: float = 0.0
     coverage_status: str = "verified"   # the snapshot's coverage status
     basket: str = "yes"                 # "yes" or "no"
 
@@ -715,6 +766,8 @@ class ReplayHarness:
         self.incomplete_snapshots_skipped: int = 0
         self.unsupported_fee_type_skipped: int = 0
         self.malformed_lines_skipped: int = 0
+        self.past_close_skipped: int = 0
+        self.expiry_notes: Set[str] = set()
         self.coverage_skipped: Dict[str, int] = {s: 0 for s in STATUSES if s not in SOLVABLE_STATUSES}
         self.coverage_reasons: Dict[str, str] = {}
         self.coverage_solved: Dict[str, int] = {s: 0 for s in SOLVABLE_STATUSES}
@@ -767,12 +820,19 @@ class ReplayHarness:
         fee settings are overridden). A missing or null multiplier is assumed 1.0 and a
         missing type quadratic; snapshots with an unsupported type (e.g. flat) are
         skipped and counted.
+
+        Time to close: each snapshot's days_to_expiry is (latest expected_expiration_time,
+        else close_time, among its markets - timestamp) / 86400 (see time_to_close). If no
+        market has either, the config's days_to_expiry is used and the report says
+        "days to expiry: assumed X". Snapshots at or after close are skipped and counted.
         """
         self.trade_log.clear()
         self.total_snapshots_processed = 0
         self.incomplete_snapshots_skipped = 0
         self.unsupported_fee_type_skipped = 0
         self.malformed_lines_skipped = 0
+        self.past_close_skipped = 0
+        self.expiry_notes = set()
         self.coverage_skipped = {s: 0 for s in STATUSES if s not in SOLVABLE_STATUSES}
         self.coverage_reasons = {}
         self.coverage_solved = {s: 0 for s in SOLVABLE_STATUSES}
@@ -821,8 +881,17 @@ class ReplayHarness:
                 )
                 self.fee_notes.update(notes)
                 self.fee_multipliers_used.add(fee_multiplier)
+                ts = snapshot.get("timestamp", float(line_idx))
+                days, _, past_close = time_to_close(snapshot.get("markets", []), ts)
+                if past_close:
+                    self.past_close_skipped += 1
+                    continue
+                if days is None:
+                    days = self.config.days_to_expiry
+                    self.expiry_notes.add(f"days to expiry: assumed {days:g}")
+
                 snapshot_config = dataclasses.replace(
-                    self.config, fee_type=fee_type, fee_multiplier=fee_multiplier
+                    self.config, fee_type=fee_type, fee_multiplier=fee_multiplier, days_to_expiry=days
                 )
 
                 # YES basket: only a basket that provably covers every result.
@@ -855,7 +924,6 @@ class ReplayHarness:
 
                 if not (yes_ok or no_ok):
                     continue
-                ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
                 markets = snapshot.get("markets", [])
@@ -919,6 +987,7 @@ class ReplayHarness:
                                 aroc=sim["aroc"],
                                 survival_prob=sim["survival_prob"],
                                 state_prices=sim.get("state_prices", []),
+                                days_to_expiry=round(days, 6),
                                 coverage_status=coverage.status,
                                 basket=basket,
                             )
@@ -1009,6 +1078,8 @@ class ReplayHarness:
             "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
             "unsupported_fee_type_skipped": self.unsupported_fee_type_skipped,
             "malformed_lines_skipped": self.malformed_lines_skipped,
+            "past_close_skipped": self.past_close_skipped,
+            "expiry_notes": sorted(self.expiry_notes),
             "coverage_skipped": dict(self.coverage_skipped),
             "coverage_reasons": dict(self.coverage_reasons),
             "by_coverage": by_coverage,
@@ -1044,6 +1115,7 @@ class ReplayHarness:
         print(f"  Malformed Lines Skipped: {summary['malformed_lines_skipped']}")
         print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
         print(f"  Unsupported Fee Type:    {summary['unsupported_fee_type_skipped']} skipped")
+        print(f"  At or After Close:       {summary['past_close_skipped']} skipped")
         # Coverage counters describe YES-basket eligibility only.
         skipped = summary["coverage_skipped"]
         print(
@@ -1067,6 +1139,8 @@ class ReplayHarness:
         print(f"  Fee Multiplier(s) Used:  {multipliers}")
         if summary["fee_notes"]:
             print(f"  Fee Assumptions:         {'; '.join(summary['fee_notes'])}")
+        if summary["expiry_notes"]:
+            print(f"  Expiry Assumptions:      {'; '.join(summary['expiry_notes'])}")
         print(f"  Opportunities Detected:  {summary['opportunities_detected']}")
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")

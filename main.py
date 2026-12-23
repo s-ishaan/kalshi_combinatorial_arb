@@ -25,6 +25,7 @@ from feed import (
     _fetch_with_retry,
     NO_BASKET_LABEL,
     no_basket_allowed,
+    time_to_close,
 )
 from coverage import check_coverage, load_allowlist, step_entry_for_series
 from fees import effective_fee_settings, is_supported_fee_type
@@ -183,6 +184,10 @@ def _money(x: float) -> str:
     return f"{'+' if x >= 0 else '-'}${abs(x):.4f}"
 
 
+# Used only when no market of an event has an expected_expiration_time or close_time.
+LIVE_DEFAULT_DAYS_TO_EXPIRY = 7.0
+
+
 def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None) -> None:
     """Scans active mutually exclusive events directly from Kalshi's public API."""
     print("=" * 76)
@@ -245,6 +250,18 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             print("-" * 76)
             continue
 
+        # Time to close: capital is locked until settlement (see feed.time_to_close).
+        days, field, past_close = time_to_close(markets, time.time())
+        if past_close:
+            print("    [Expiry]: at or after close; skipping event.")
+            print("-" * 76)
+            continue
+        if days is None:
+            days = LIVE_DEFAULT_DAYS_TO_EXPIRY
+            print(f"    [Expiry]: days to expiry: assumed {days:g}")
+        else:
+            print(f"    [Expiry]: {days:.2f} days to the latest {field}")
+
         # Build the book (YES asks and NO asks); any failed book fetch skips the event.
         book = OrderBook(num_outcomes=len(markets))
         failed = None
@@ -262,7 +279,7 @@ def run_live_scanner(limit: int = 5, client: Optional[KalshiPublicClient] = None
             continue
 
         solve_kwargs = dict(
-            num_outcomes=len(markets), fee_multiplier=fee_multiplier, fee_type=fee_type, days_to_expiry=7.0
+            num_outcomes=len(markets), fee_multiplier=fee_multiplier, fee_type=fee_type, days_to_expiry=days
         )
 
         if yes_ok:

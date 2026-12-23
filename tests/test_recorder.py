@@ -35,6 +35,7 @@ EVENT = {
             "ticker": "TEST-EVENT-T50",
             "yes_sub_title": "49 or below",
             "close_time": "2026-12-23T04:59:00Z",
+            "expected_expiration_time": "2026-12-23T20:00:00Z",
             "strike_type": "less",
             "cap_strike": 50,
             "status": "active",
@@ -54,7 +55,9 @@ EVENT = {
 class FakeClock:
     """Deterministic clock: sleep() advances time instead of blocking."""
 
-    def __init__(self, start=1_000_000.0):
+    # 2026-12-22T04:59:00Z, one day before the mocked markets' close_time, so replayed
+    # recordings have a real time to close (1 day) and clear the hurdle.
+    def __init__(self, start=1_797_915_540.0):
         self.now = start
         self.sleeps = []
 
@@ -161,6 +164,8 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(m1["floor_strike"], 50)
         self.assertIsNone(m1["cap_strike"])
         self.assertEqual(m0["close_time"], "2026-12-23T04:59:00Z")
+        self.assertEqual(m0["expected_expiration_time"], "2026-12-23T20:00:00Z")
+        self.assertIsNone(m1["expected_expiration_time"])  # missing in the API -> null
         self.assertEqual(m0["orderbook"], BOOK)
         self.assertEqual(m0["status"], "active")
         self.assertIsNone(snap["strike_step"])  # series TEST is not in the step table
