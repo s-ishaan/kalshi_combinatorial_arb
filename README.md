@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-15%2F15%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-27%2F27%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -109,19 +109,21 @@ kalshi/
 ├── solver.py           # SciPy HiGHS LP solver with epigraph & state price extraction
 ├── backtest.py         # Latency decay, queue haircut simulator & capacity curves
 ├── feed.py             # Kalshi unauthenticated REST client, parser & ReplayHarness
-├── main.py             # Unified CLI runner (replay, live, and benchmark modes)
+├── main.py             # Unified CLI runner (replay, live, benchmark, and record modes)
 ├── run.sh              # One-command all-in-one demo runner (tests + replay + benchmark + live)
 ├── Makefile            # Quick command targets (make demo, make test, make replay, etc.)
 ├── .env.example        # Environment configuration template (API URLs, fees, latencies)
 ├── data/
-│   └── synthetic_replay_sp500.jsonl  # Synthetic fixture: 25 1-minute snapshots (not Kalshi data)
+│   ├── synthetic_replay_sp500.jsonl  # Synthetic fixture: 25 1-minute snapshots (not Kalshi data)
+│   └── recorded/                     # Live recordings from --mode record (gitignored)
 ├── scripts/
 │   └── make_synthetic_replay.py   # Regenerates the synthetic fixture
 ├── tests/
 │   ├── test_book.py    # Order book mapping and aggregation tests
 │   ├── test_solver.py  # LP constraints, budget capping, state price tests
 │   ├── test_backtest.py# Latency decay and capacity curve monotonicity tests
-│   └── test_feed.py    # Kalshi JSON parsing and replay harness tests
+│   ├── test_feed.py    # Kalshi JSON parsing and replay harness tests
+│   └── test_recorder.py# Recorder (mocked client) and replay heading tests
 ├── requirements.txt    # Project dependencies
 └── README.md
 ```
@@ -139,7 +141,11 @@ kalshi/
 git clone https://github.com/your-username/kalshi-combinatorial-arb.git
 cd kalshi-combinatorial-arb
 
-# Install dependencies
+# Create and activate a virtual environment (.venv is gitignored)
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Install dependencies into it
 pip install -r requirements.txt
 
 # (Optional) Copy configuration template
@@ -149,7 +155,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (15 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (27 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -181,6 +187,7 @@ python3 main.py --mode replay
 ============================================================================
   Dataset:                 data/synthetic_replay_sp500.jsonl
   Snapshots Processed:     25
+  Incomplete Skipped:      0
   Opportunities Detected:  8
   Trades Executed:         8
   Execution Fill Rate:     68.04% (Avg Latency Survival)
@@ -204,7 +211,19 @@ python3 main.py --mode live
 # or: make live
 ```
 
-#### C. Run Benchmark Simulation (Capacity Curve Analysis)
+#### C. Record Live Kalshi Order Books
+Appends snapshots of one event's order books to `data/recorded/<event_ticker>_<UTC date>.jsonl` (or `--output`), every `--interval` seconds measured start to start:
+```bash
+python3 main.py --mode record --event KXHIGHNY-26DEC22 --interval 60 --count 120
+# omit --count to record until Ctrl-C
+```
+The books in a snapshot are fetched one after another, not atomically; each market saves its own `fetched_at`, and the summary prints the widest first-to-last fetch gap. A book that still fails after 3 retries (with backoff, including on HTTP 429) is saved as `orderbook: null` with its error, and the snapshot is marked `complete: false`. Replaying a recording skips and counts incomplete snapshots:
+```bash
+python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-23.jsonl
+```
+Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
+
+#### D. Run Benchmark Simulation (Capacity Curve Analysis)
 Simulates an FOMC rate decision market and prints the diminishing marginal returns curve:
 ```bash
 python3 main.py --mode benchmark
@@ -234,12 +253,14 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 15 unit tests verify:
+All 27 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
 * Latency decay mathematical properties.
 * Kalshi JSON order book parsing and replay harness execution.
+* Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).
+* Replay skipping of incomplete snapshots and source-based replay headings.
 
 ---
 

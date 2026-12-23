@@ -10,6 +10,9 @@ starting 2024-10-30 15:00:00 UTC. The YES asks implied by the best NO bids sum t
   * 0.94 at steps 15-18 (built-in arbitrage window #2)
   * 1.04 at every other step (no arbitrage)
 
+Every snapshot carries "source": "synthetic", which the replay uses for its
+headings.
+
 Because the arbitrage windows are planted, P&L from replaying this fixture
 exercises the code path; it is not evidence of a tradable edge.
 
@@ -83,6 +86,7 @@ def build_snapshot(step: int) -> dict:
             }
             for i, (ticker, subtitle) in enumerate(MARKETS)
         ],
+        "source": "synthetic",
     }
 
 

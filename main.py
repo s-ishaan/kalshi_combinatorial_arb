@@ -5,6 +5,7 @@ Supported Modes:
   1. --mode replay   (Default): Order book replay over a synthetic fixture of 1-minute snapshots (not Kalshi data).
   2. --mode live     : Real-time scanner pulling live mutually exclusive events from Kalshi's public API.
   3. --mode benchmark: Synthetic 3-outcome FOMC interest rate decision benchmark with depth capacity curve.
+  4. --mode record   : Append live order book snapshots of one Kalshi event to a JSONL file.
 """
 import argparse
 import sys
@@ -13,7 +14,13 @@ from typing import Optional
 from book import OrderBook, ContractType, Side
 from solver import solve_combinatorial_arbitrage
 from backtest import BacktestConfig, simulate_execution, generate_capacity_curve
-from feed import KalshiPublicClient, ReplayHarness, parse_kalshi_orderbook
+from feed import (
+    KalshiPublicClient,
+    ReplayHarness,
+    parse_kalshi_orderbook,
+    dataset_source_label,
+    record_event_snapshots,
+)
 
 
 def run_benchmark() -> None:
@@ -145,7 +152,8 @@ def run_benchmark() -> None:
 def run_replay(file_path: str = "data/synthetic_replay_sp500.jsonl") -> None:
     """Replays order book snapshots from a JSONL file (by default, the synthetic fixture)."""
     print("=" * 76)
-    print("  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - SYNTHETIC FIXTURE REPLAY")
+    label = dataset_source_label(file_path)
+    print(f"  MUTUALLY EXCLUSIVE BASKET ARBITRAGE ENGINE - {label} REPLAY")
     print("=" * 76)
     print(f"  Source Dataset: {file_path}")
 
@@ -231,9 +239,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--mode",
-        choices=["replay", "live", "benchmark"],
+        choices=["replay", "live", "benchmark", "record"],
         default="replay",
-        help="Execution mode: 'replay' (synthetic fixture of 1-minute snapshots), 'live' (live API scanner), 'benchmark' (synthetic FOMC 3-bracket test)",
+        help="Execution mode: 'replay' (synthetic fixture of 1-minute snapshots), 'live' (live API scanner), 'benchmark' (synthetic FOMC 3-bracket test), 'record' (append live snapshots of --event to a file)",
     )
     parser.add_argument(
         "--dataset",
@@ -241,7 +249,35 @@ def main() -> None:
         default="data/synthetic_replay_sp500.jsonl",
         help="Path to replay dataset file (for --mode replay)",
     )
+    parser.add_argument("--event", type=str, help="Event ticker to record (for --mode record)")
+    parser.add_argument(
+        "--interval", type=float, default=60.0,
+        help="Seconds between snapshot starts (for --mode record, default 60)",
+    )
+    parser.add_argument(
+        "--count", type=int, default=None,
+        help="Snapshots to record (for --mode record; default: until Ctrl-C)",
+    )
+    parser.add_argument(
+        "--output", type=str, default=None,
+        help="Recording file to append to (default: data/recorded/<event>_<UTC date>.jsonl)",
+    )
     args = parser.parse_args()
+
+    if args.mode == "record":
+        if not args.event:
+            parser.error("--mode record requires --event")
+        if args.interval <= 0:
+            parser.error("--interval must be positive")
+        if args.count is not None and args.count <= 0:
+            parser.error("--count must be positive")
+        record_event_snapshots(
+            event_ticker=args.event,
+            num_snapshots=args.count,
+            interval_sec=args.interval,
+            output_path=args.output,
+        )
+        return
 
     if args.mode == "replay":
         run_replay(args.dataset)

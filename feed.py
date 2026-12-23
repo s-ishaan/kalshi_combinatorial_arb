@@ -3,7 +3,8 @@ feed.py: Kalshi public API adapter (live market data), order book parser,
 snapshot recorder, and snapshot replay engine.
 """
 from dataclasses import dataclass
-from typing import List, Dict, Any, Optional
+from datetime import datetime, timezone
+from typing import Callable, List, Dict, Any, Optional, Set, Tuple
 import json
 import os
 import time
@@ -13,6 +14,15 @@ import urllib.error
 from book import OrderBook
 from solver import solve_combinatorial_arbitrage
 from backtest import BacktestConfig, simulate_execution
+
+
+class KalshiHTTPError(RuntimeError):
+    """HTTP error from the Kalshi API. Carries the status code and any Retry-After value."""
+
+    def __init__(self, message: str, status: int, retry_after_sec: Optional[float] = None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after_sec = retry_after_sec
 
 
 class KalshiPublicClient:
@@ -38,7 +48,15 @@ class KalshiPublicClient:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"Kalshi API HTTP {e.code}: {e.reason} ({url})") from e
+            retry_after: Optional[float] = None
+            try:
+                header = e.headers.get("Retry-After") if e.headers else None
+                retry_after = float(header) if header else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise KalshiHTTPError(
+                f"Kalshi API HTTP {e.code}: {e.reason} ({url})", status=e.code, retry_after_sec=retry_after
+            ) from e
         except urllib.error.URLError as e:
             raise RuntimeError(f"Failed to connect to Kalshi API: {e.reason}") from e
 
@@ -64,8 +82,12 @@ class KalshiPublicClient:
 
     def get_event_orderbooks(self, event_ticker: str) -> Dict[str, Any]:
         """
-        Fetches a synchronized snapshot of order books across all constituent
-        markets of a mutually exclusive event.
+        Fetches the order books of all constituent markets of an event.
+
+        The books are fetched one after another, not atomically, so they are NOT a
+        synchronized snapshot: each book reflects the market at its own fetch time.
+        For recording, use record_event_snapshots, which saves per-book fetch times
+        and retries failed fetches.
         """
         event = self.get_event(event_ticker)
         markets = event.get("markets", [])
@@ -159,32 +181,270 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
     return levels_added
 
 
+# ------------------------------------------------------------------------------
+# Dataset source labels
+# ------------------------------------------------------------------------------
+SOURCE_LABELS = {
+    "synthetic": "SYNTHETIC FIXTURE",
+    "kalshi_live": "KALSHI RECORDING",
+}
+UNKNOWN_SOURCE_LABEL = "UNKNOWN SOURCE"
+
+
+def label_for_sources(sources: Set[Optional[str]]) -> str:
+    """
+    Maps the set of "source" values seen in a dataset to a heading label.
+    Only a single, known source gets a specific label; a missing key, an unknown
+    value, a mix of sources or an empty file all give UNKNOWN SOURCE.
+    """
+    if len(sources) == 1:
+        (only,) = tuple(sources)
+        return SOURCE_LABELS.get(only, UNKNOWN_SOURCE_LABEL)
+    return UNKNOWN_SOURCE_LABEL
+
+
+def dataset_source_label(file_path: str) -> str:
+    """Reads every snapshot's "source" key in a JSONL file and returns its heading label."""
+    sources: Set[Optional[str]] = set()
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                sources.add(json.loads(line).get("source"))
+    return label_for_sources(sources)
+
+
+# ------------------------------------------------------------------------------
+# Live recorder
+# ------------------------------------------------------------------------------
+def default_recording_path(event_ticker: str, now: Optional[float] = None) -> str:
+    """Default output path: data/recorded/<event_ticker>_<UTC date>.jsonl"""
+    ts = time.time() if now is None else now
+    date = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    return os.path.join("data", "recorded", f"{event_ticker}_{date}.jsonl")
+
+
+def _fetch_with_retry(
+    fn: Callable[[], Any],
+    max_retries: int,
+    backoff_base_sec: float,
+    sleep_fn: Callable[[float], None],
+    max_backoff_sec: float = 30.0,
+):
+    """
+    Calls fn(), retrying up to max_retries times with exponential backoff
+    (base, 2*base, 4*base, ...). Any exception is retried, including HTTP 429;
+    for an HTTP error with a Retry-After header, the wait is at least that long.
+
+    Returns (result, error_text, attempts); result is None when every attempt failed.
+    """
+    last_error = ""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn(), None, attempt + 1
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001 - one bad fetch must not stop the recording
+            last_error = f"{type(e).__name__}: {e}"
+            if attempt == max_retries:
+                break
+            wait = backoff_base_sec * (2 ** attempt)
+            retry_after = getattr(e, "retry_after_sec", None)
+            if retry_after:
+                wait = max(wait, retry_after)
+            sleep_fn(min(wait, max_backoff_sec))
+    return None, last_error, max_retries + 1
+
+
+def capture_event_snapshot(
+    client: "KalshiPublicClient",
+    event_ticker: str,
+    cached_event: Optional[Dict[str, Any]] = None,
+    max_retries: int = 3,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    time_fn: Callable[[], float] = time.time,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """
+    Captures one snapshot of an event's order books, fetched in sequence (not atomically).
+
+    Returns (snapshot, event_metadata). If the event metadata fetch fails, the last
+    good metadata (cached_event) is reused and the error is saved in "event_error".
+    A book that still fails after retries is saved as orderbook: null with its error
+    text, and the snapshot is marked complete: false.
+    """
+    started_at = time_fn()
+
+    event, event_error, _ = _fetch_with_retry(
+        lambda: client.get_event(event_ticker), max_retries, backoff_base_sec, sleep_fn
+    )
+    if not event:
+        event_error = event_error or "Event response had no event data"
+        event = cached_event
+
+    snapshot: Dict[str, Any] = {
+        "timestamp": started_at,
+        "started_at": started_at,
+        "ended_at": None,
+        "source": "kalshi_live",
+        "event_ticker": event_ticker,
+        "series_ticker": (event or {}).get("series_ticker"),
+        "event_title": (event or {}).get("title"),
+        "mutually_exclusive": (event or {}).get("mutually_exclusive"),
+        "complete": True,
+        "event_error": event_error,
+        "fetch_spread_sec": None,
+        "markets": [],
+    }
+
+    markets = (event or {}).get("markets") or []
+    if not markets:
+        snapshot["complete"] = False
+        snapshot["event_error"] = event_error or "Event has no nested markets"
+
+    fetch_times: List[float] = []
+    for m in markets:
+        ticker = m.get("ticker")
+        ob, err, attempts = _fetch_with_retry(
+            lambda: client.get_orderbook(ticker), max_retries, backoff_base_sec, sleep_fn
+        )
+        fetched_at = time_fn()
+        if ob is None:
+            snapshot["complete"] = False
+        else:
+            fetch_times.append(fetched_at)
+        snapshot["markets"].append({
+            "ticker": ticker,
+            # The API names this field yes_sub_title; older payloads use subtitle.
+            "subtitle": m.get("yes_sub_title") or m.get("subtitle"),
+            "fetched_at": fetched_at if ob is not None else None,
+            "close_time": m.get("close_time"),
+            "strike_type": m.get("strike_type"),
+            "floor_strike": m.get("floor_strike"),
+            "cap_strike": m.get("cap_strike"),
+            "orderbook": ob,
+            "error": err,
+            "attempts": attempts,
+        })
+
+    if fetch_times:
+        snapshot["fetch_spread_sec"] = max(fetch_times) - min(fetch_times)
+    snapshot["ended_at"] = time_fn()
+    return snapshot, event
+
+
 def record_event_snapshots(
     event_ticker: str,
-    num_snapshots: int = 10,
-    interval_sec: float = 1.0,
-    output_path: str = "data/recorded_replay.jsonl",
-) -> None:
+    num_snapshots: Optional[int] = None,
+    interval_sec: float = 60.0,
+    output_path: Optional[str] = None,
+    client: Optional["KalshiPublicClient"] = None,
+    max_retries: int = 3,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    time_fn: Callable[[], float] = time.time,
+    verbose: bool = True,
+) -> Dict[str, Any]:
     """
-    Polls an active Kalshi event and writes time-series L2 order book snapshots to a JSONL file.
-    """
-    client = KalshiPublicClient()
-    print(f"Recording {num_snapshots} snapshots for event '{event_ticker}' (interval: {interval_sec}s)...")
+    Polls a live Kalshi event and appends L2 order book snapshots to a JSONL file.
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        for i in range(num_snapshots):
-            try:
-                snapshot = client.get_event_orderbooks(event_ticker)
+    - Appends; never overwrites. Creates the output folder if missing.
+      Default path: data/recorded/<event_ticker>_<UTC date>.jsonl
+    - The interval is measured start to start, so fetch time does not add drift.
+      If a snapshot overruns the interval, the next one starts immediately and the
+      schedule restarts from there (no burst of catch-up snapshots).
+    - num_snapshots=None records until interrupted. Ctrl-C stops cleanly: each saved
+      line is a whole snapshot, and a snapshot still being fetched is discarded.
+
+    Returns a summary dict: path, snapshots_saved, incomplete, max_fetch_spread_sec,
+    late_starts, interrupted.
+    """
+    client = client or KalshiPublicClient()
+    path = output_path or default_recording_path(event_ticker, time_fn())
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+
+    summary: Dict[str, Any] = {
+        "path": path,
+        "snapshots_saved": 0,
+        "incomplete": 0,
+        "max_fetch_spread_sec": None,
+        "late_starts": 0,
+        "interrupted": False,
+    }
+
+    if verbose:
+        count_text = "until Ctrl-C" if num_snapshots is None else f"{num_snapshots} snapshots"
+        print(f"Recording '{event_ticker}' every {interval_sec:g}s, {count_text}, appending to {path}")
+
+    cached_event: Optional[Dict[str, Any]] = None
+    next_start = time_fn()
+    i = 0
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            while num_snapshots is None or i < num_snapshots:
+                wait = next_start - time_fn()
+                if wait > 0:
+                    sleep_fn(wait)
+                elif i > 0 and wait < 0:
+                    summary["late_starts"] += 1
+                    next_start = time_fn()
+
+                snapshot, event = capture_event_snapshot(
+                    client, event_ticker, cached_event,
+                    max_retries=max_retries, backoff_base_sec=backoff_base_sec,
+                    sleep_fn=sleep_fn, time_fn=time_fn,
+                )
+                if event:
+                    cached_event = event
+
                 f.write(json.dumps(snapshot) + "\n")
                 f.flush()
-                print(f"  [Snapshot {i + 1}/{num_snapshots}] Captured {len(snapshot['markets'])} markets at {snapshot['timestamp']:.2f}")
-            except Exception as e:
-                print(f"  [Snapshot {i + 1}/{num_snapshots}] Error: {e}")
+                os.fsync(f.fileno())
 
-            if i < num_snapshots - 1:
-                time.sleep(interval_sec)
+                i += 1
+                summary["snapshots_saved"] += 1
+                if not snapshot["complete"]:
+                    summary["incomplete"] += 1
+                spread = snapshot["fetch_spread_sec"]
+                if spread is not None and (
+                    summary["max_fetch_spread_sec"] is None or spread > summary["max_fetch_spread_sec"]
+                ):
+                    summary["max_fetch_spread_sec"] = spread
 
-    print(f"Recording complete. Output saved to {output_path}")
+                if verbose:
+                    total = "?" if num_snapshots is None else num_snapshots
+                    status = "complete" if snapshot["complete"] else "INCOMPLETE"
+                    spread_text = "n/a" if spread is None else f"{spread:.2f}s"
+                    print(
+                        f"  [Snapshot {i}/{total}] {len(snapshot['markets'])} markets, {status}, "
+                        f"book fetch spread {spread_text}"
+                    )
+
+                next_start += interval_sec
+    except KeyboardInterrupt:
+        summary["interrupted"] = True
+
+    if verbose:
+        print_recording_summary(summary)
+    return summary
+
+
+def print_recording_summary(summary: Dict[str, Any]) -> None:
+    spread = summary["max_fetch_spread_sec"]
+    print("\n" + "=" * 76)
+    print("  RECORDING SUMMARY" + ("  (stopped by Ctrl-C)" if summary["interrupted"] else ""))
+    print("=" * 76)
+    print(f"  Output File:             {summary['path']}")
+    print(f"  Snapshots Saved:         {summary['snapshots_saved']}")
+    print(f"  Incomplete Snapshots:    {summary['incomplete']}")
+    print(f"  Late Starts:             {summary['late_starts']}")
+    print(
+        "  Max Book Fetch Spread:   "
+        + ("n/a" if spread is None else f"{spread:.3f}s (first to last book fetch in one snapshot)")
+    )
+    print("=" * 76)
 
 
 @dataclass
@@ -217,7 +477,9 @@ class ReplayHarness:
         self.capital_cap = capital_cap
         self.trade_log: List[ReplayTradeRecord] = []
         self.total_snapshots_processed: int = 0
+        self.incomplete_snapshots_skipped: int = 0
         self.opportunities_detected: int = 0
+        self.sources: Set[Optional[str]] = set()
 
     def run(self) -> Dict[str, Any]:
         """
@@ -225,7 +487,9 @@ class ReplayHarness:
         """
         self.trade_log.clear()
         self.total_snapshots_processed = 0
+        self.incomplete_snapshots_skipped = 0
         self.opportunities_detected = 0
+        self.sources = set()
 
         with open(self.replay_file_path, "r", encoding="utf-8") as f:
             for line_idx, line in enumerate(f):
@@ -235,6 +499,12 @@ class ReplayHarness:
 
                 snapshot = json.loads(line)
                 self.total_snapshots_processed += 1
+                self.sources.add(snapshot.get("source"))
+
+                # Snapshots with a missing book are skipped. Files without the key are complete.
+                if snapshot.get("complete", True) is False:
+                    self.incomplete_snapshots_skipped += 1
+                    continue
                 ts = snapshot.get("timestamp", float(line_idx))
                 iso_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
 
@@ -294,6 +564,8 @@ class ReplayHarness:
 
         return {
             "total_snapshots": self.total_snapshots_processed,
+            "incomplete_snapshots_skipped": self.incomplete_snapshots_skipped,
+            "source_label": self.source_label,
             "opportunities_detected": self.opportunities_detected,
             "total_trades_executed": len(self.trade_log),
             "cumulative_pnl": round(total_pnl, 4),
@@ -303,14 +575,20 @@ class ReplayHarness:
             "trade_records": [t.__dict__ for t in self.trade_log],
         }
 
+    @property
+    def source_label(self) -> str:
+        """Dataset label from the snapshots' "source" key, as seen in the last run()."""
+        return label_for_sources(self.sources)
+
     def print_report(self) -> None:
         """Prints a performance and trade execution summary."""
         summary = self.get_summary()
         print("\n" + "=" * 76)
-        print("  SYNTHETIC FIXTURE REPLAY - EXECUTION REPORT")
+        print(f"  {summary['source_label']} REPLAY - EXECUTION REPORT")
         print("=" * 76)
         print(f"  Dataset:                 {self.replay_file_path}")
         print(f"  Snapshots Processed:     {summary['total_snapshots']}")
+        print(f"  Incomplete Skipped:      {summary['incomplete_snapshots_skipped']}")
         print(f"  Opportunities Detected:  {summary['opportunities_detected']}")
         print(f"  Trades Executed:         {summary['total_trades_executed']}")
         print(f"  Execution Fill Rate:     {(summary['average_survival_prob'] * 100):.2f}% (Avg Latency Survival)")
