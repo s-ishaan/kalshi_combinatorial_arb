@@ -164,7 +164,7 @@ def parse_kalshi_orderbook(book: OrderBook, outcome_idx: int, ob_json: Dict[str,
       Kalshi's internal matching engine stores resting limit orders as bids.
       - A resting bid to buy NO at price p_no with quantity q is synthetically
         equivalent to an ASK to sell YES at (1.00 - p_no) with quantity q.
-      - Therefore, any combinatorial basket buyer purchasing YES contracts across outcomes
+      - Therefore, a YES-basket buyer purchasing YES contracts across outcomes
         executes against resting NO bids (no_dollars) in Kalshi's book.
       - Likewise a resting YES bid at p (yes_dollars) is a NO ask at (1.00 - p), which a
         NO-basket buyer takes. These go to book.get_no_asks(), never to the YES asks.
@@ -788,8 +788,8 @@ class ReplayHarness:
     """
     Event-driven replay harness.
     Replays a sequence of L2 market snapshots from a JSONL file (e.g. the synthetic
-    fixture, or a file written by record_event_snapshots), solves for combinatorial arbitrage,
-    and applies execution realism (queue priority haircuts & latency decay).
+    fixture, or a file written by record_event_snapshots), plans the YES and NO baskets
+    on queue-haircut depth, and reports each trade's leg risk (see legrisk.py).
 
     Session accounting (all reset at the start of run()):
       - Used depth is tracked per (market ticker, basket, price), so the same resting

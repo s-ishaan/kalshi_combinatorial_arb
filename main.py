@@ -1,5 +1,5 @@
 """
-main.py: Unified CLI & Execution Engine for Prediction Market Combinatorial Arbitrage.
+main.py: CLI for mutually exclusive basket arbitrage research. It never places orders.
 
 Supported Modes:
   1. --mode replay   (Default): Order book replay over a synthetic fixture of 1-minute snapshots (not Kalshi data).
@@ -138,7 +138,7 @@ def run_benchmark(config: Optional[BacktestConfig] = None) -> None:
     top_sum = sum(top_prices)
     print(f"\n    Top-of-Book Ask Sum: ${top_sum:.2f} (discount to $1 before fees: ${(1.0 - top_sum):.2f})")
 
-    print("\n[3] Solving Combinatorial Arbitrage on the Full Displayed Book (HiGHS LP Solver):")
+    print("\n[3] Solving the YES Basket on the Full Displayed Book (HiGHS LP Solver):")
     solver_res = solve_combinatorial_arbitrage(
         num_outcomes=num_outcomes,
         levels=canonical_asks,

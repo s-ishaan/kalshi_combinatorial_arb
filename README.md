@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-175%2F175%20passing-brightgreen.svg)]()
+[![tests](https://github.com/s-ishaan/kalshi_combinatorial_arb/actions/workflows/tests.yml/badge.svg)](https://github.com/s-ishaan/kalshi_combinatorial_arb/actions/workflows/tests.yml)
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay. It also evaluates the **NO basket**: buying NO on two or more outcomes of a mutually exclusive event, which needs only "at most one YES", not exhaustiveness.
 
@@ -188,7 +188,6 @@ kalshi/
 ├── main.py             # Unified CLI runner (replay, live, benchmark, and record modes)
 ├── run.sh              # One-command all-in-one demo runner (tests + replay + benchmark + live)
 ├── Makefile            # Quick command targets (make demo, make test, make replay, etc.)
-├── .env.example        # Environment configuration template (API URLs, fees, latencies)
 ├── data/
 │   ├── synthetic_replay_sp500.jsonl  # Synthetic fixture: 25 1-minute snapshots (not Kalshi data)
 │   ├── coverage_allowlist.json       # Hand-checked exhaustive events with non-numeric strikes (empty)
@@ -228,15 +227,14 @@ source .venv/bin/activate
 
 # Install dependencies into it
 pip install -r requirements.txt
-
-# (Optional) Copy configuration template
-cp .env.example .env
 ```
+
+Optional: `export KALSHI_API_BASE_URL=...` to point the client at another API base URL (default `https://api.elections.kalshi.com/trade-api/v2`). Every other setting is a CLI option.
 
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (175 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -385,7 +383,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 175 unit tests verify:
+The unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.

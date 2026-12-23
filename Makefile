@@ -1,25 +1,27 @@
 .PHONY: help test replay live benchmark demo
 
+# Use the repo's virtual environment if it exists, else the system python3.
+PYTHON := $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)
+
 help:
 	@echo "Available commands:"
-	@echo "  make demo       - Run tests, synthetic fixture replay, benchmark, and live scanner"
-	@echo "  make test       - Run all 175 unit tests"
-	@echo "  make replay     - Replay the synthetic fixture of 1-minute order book snapshots"
-	@echo "  make benchmark  - Run synthetic FOMC rate decision & capacity curves"
-	@echo "  make live       - Scan live public Kalshi markets in real-time"
+	@echo "  make demo       - Run the tests, synthetic fixture replay, benchmark and live scanner"
+	@echo "  make test       - Run the unit tests"
+	@echo "  make replay     - Replay the synthetic fixture of 1-minute snapshots"
+	@echo "  make benchmark  - Run the synthetic FOMC benchmark and capacity curve"
+	@echo "  make live       - Scan open Kalshi events (public API, read-only)"
 
 test:
-	python3 -m unittest discover -s tests -p "test_*.py" -v
+	$(PYTHON) -m unittest discover -s tests -p "test_*.py" -v
 
 replay:
-	python3 main.py --mode replay
+	$(PYTHON) main.py --mode replay
 
 benchmark:
-	python3 main.py --mode benchmark
+	$(PYTHON) main.py --mode benchmark
 
 live:
-	python3 main.py --mode live
+	$(PYTHON) main.py --mode live
 
 demo:
 	./run.sh
-
