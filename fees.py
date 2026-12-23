@@ -18,7 +18,6 @@ Sources
 P is the canonical YES price. P * (1 - P) is symmetric, so a NO fill at 1 - P pays the
 same fee as a YES fill at P.
 """
-from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -128,68 +127,40 @@ def effective_fee_settings(
     return fee_type, float(fee_multiplier), notes
 
 
-def _parse_ts(value: Any) -> Optional[float]:
-    """Parses an ISO 8601 date-time (or epoch number) to epoch seconds; None if unparseable."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        text = str(value).replace("Z", "+00:00")
-        dt = datetime.fromisoformat(text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except ValueError:
-        return None
-
-
 def resolve_fee_settings(
     series: Optional[Dict[str, Any]],
-    fee_changes: Optional[List[Dict[str, Any]]],
-    now: float,
+    event: Optional[Dict[str, Any]],
     series_error: Optional[str] = None,
-    fee_changes_error: Optional[str] = None,
+    event_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Decides the fee type and multiplier actually in force for an event.
+    Decides the fee type and multiplier in force for an event.
 
-    - series: the /series/<ticker> object (None if the call failed).
-    - fee_changes: event fee changes from /events/fee_changes (None if the call failed).
-    - The latest change with scheduled_ts <= now applies. A null override field falls
-      back to the series value for that field; if both are null the override is cleared
-      and the series values apply.
+    - series: the /series/<ticker> object (None if the call failed); gives fee_type and
+      fee_multiplier.
+    - event: the /events/<ticker> object (None if unavailable); its fee_type_override and
+      fee_multiplier_override, when not null, replace the series value for that field.
+      A null (or absent) override field uses the series value.
 
     Returns {"fee_type", "fee_multiplier", "fee_source", "fee_error"} where fee_source is
-    "event_override", "series" or "unavailable".
+    "event_override" (at least one override set), "series" or "unavailable".
     """
     series_type = (series or {}).get("fee_type")
     series_mult = (series or {}).get("fee_multiplier")
-    errors = [e for e in (series_error, fee_changes_error) if e]
+    type_override = (event or {}).get("fee_type_override")
+    mult_override = (event or {}).get("fee_multiplier_override")
+    error = "; ".join(e for e in (series_error, event_error) if e) or None
 
-    latest = None
-    latest_ts = None
-    for change in fee_changes or []:
-        ts = _parse_ts(change.get("scheduled_ts"))
-        if ts is None or ts > now:
-            continue
-        if latest_ts is None or ts > latest_ts:
-            latest, latest_ts = change, ts
-
-    type_override = (latest or {}).get("fee_type_override")
-    mult_override = (latest or {}).get("fee_multiplier_override")
-
-    if latest is not None and (type_override is not None or mult_override is not None):
+    if type_override is not None or mult_override is not None:
         return {
             "fee_type": type_override if type_override is not None else series_type,
             "fee_multiplier": mult_override if mult_override is not None else series_mult,
             "fee_source": "event_override",
-            "fee_error": "; ".join(errors) or None,
+            "fee_error": error,
         }
-
     return {
         "fee_type": series_type,
         "fee_multiplier": series_mult,
         "fee_source": "series" if series is not None else "unavailable",
-        "fee_error": "; ".join(errors) or None,
+        "fee_error": error,
     }

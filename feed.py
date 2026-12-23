@@ -9,7 +9,6 @@ from typing import Callable, List, Dict, Any, Optional, Set, Tuple
 import json
 import os
 import time
-import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -86,22 +85,6 @@ class KalshiPublicClient:
         if not series:
             raise ValueError(f"Series response for {series_ticker} had no series data")
         return series
-
-    def get_event_fee_changes(self, event_ticker: str, max_pages: int = 100) -> List[Dict[str, Any]]:
-        """
-        Fetches all event fee-override changes for an event from /events/fee_changes,
-        following the pagination cursor until it is empty.
-        """
-        changes: List[Dict[str, Any]] = []
-        cursor = ""
-        for _ in range(max_pages):
-            query = urllib.parse.urlencode({"event_ticker": event_ticker, "limit": 1000, "cursor": cursor})
-            data = self._get(f"/events/fee_changes?{query}")
-            changes.extend(data.get("event_fee_changes") or [])
-            cursor = data.get("cursor") or ""
-            if not cursor:
-                break
-        return changes
 
     def get_orderbook(self, market_ticker: str) -> Dict[str, Any]:
         """Fetches raw L2 order book depth for a specific contract ticker."""
@@ -323,59 +306,56 @@ def _fetch_with_retry(
     return None, last_error, max_retries + 1
 
 
-def fetch_fee_settings(
+def fetch_series(
     client: "KalshiPublicClient",
-    event_ticker: str,
-    series_ticker: Optional[str] = None,
+    series_ticker: Optional[str],
     series_cache: Optional[Dict[str, Tuple[Optional[Dict[str, Any]], Optional[str]]]] = None,
     max_retries: int = 3,
     backoff_base_sec: float = 1.0,
     sleep_fn: Callable[[float], None] = time.sleep,
-    time_fn: Callable[[], float] = time.time,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fetches /series/<ticker> with retries (cached per series). Returns (series, error)."""
+    if not series_ticker:
+        return None, "series: unknown series_ticker"
+    if series_cache is not None and series_ticker in series_cache:
+        return series_cache[series_ticker]
+    series, err, _ = _fetch_with_retry(
+        lambda: client.get_series(series_ticker), max_retries, backoff_base_sec, sleep_fn
+    )
+    result = (series, f"series: {err}" if err else None)
+    if series_cache is not None:
+        series_cache[series_ticker] = result
+    return result
+
+
+def fetch_fee_settings(
+    client: "KalshiPublicClient",
+    event_ticker: str,
+    event: Optional[Dict[str, Any]] = None,
+    series_cache: Optional[Dict[str, Tuple[Optional[Dict[str, Any]], Optional[str]]]] = None,
+    max_retries: int = 3,
+    backoff_base_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """
-    Determines the fee type and multiplier in force for an event, with retries:
-    the series fee settings (/series/<ticker>, cached per series in series_cache) and
-    any event override (/events/fee_changes). See fees.resolve_fee_settings.
+    Determines the fee type and multiplier in force for an event, with retries: the
+    series fee settings (/series/<ticker>, cached per series) and the event's own
+    fee_type_override / fee_multiplier_override (/events/<ticker>, fetched unless
+    event is given). See fees.resolve_fee_settings.
 
-    Returns {"fee_type", "fee_multiplier", "fee_source", "fee_error"}. Failed calls
-    fall back (override -> series -> unavailable) and their errors go in fee_error.
+    Returns {"fee_type", "fee_multiplier", "fee_source", "fee_error"}.
     """
-    errors: List[str] = []
-    if not series_ticker:
+    event_error: Optional[str] = None
+    if event is None:
         event, err, _ = _fetch_with_retry(
             lambda: client.get_event(event_ticker), max_retries, backoff_base_sec, sleep_fn
         )
-        series_ticker = (event or {}).get("series_ticker")
-        if not series_ticker:
-            errors.append(f"event: {err or 'no series_ticker'}")
-
-    series: Optional[Dict[str, Any]] = None
-    series_error: Optional[str] = None
-    if series_ticker:
-        if series_cache is not None and series_ticker in series_cache:
-            series, series_error = series_cache[series_ticker]
-        else:
-            series, err, _ = _fetch_with_retry(
-                lambda: client.get_series(series_ticker), max_retries, backoff_base_sec, sleep_fn
-            )
-            series_error = f"series: {err}" if err else None
-            if series_cache is not None:
-                series_cache[series_ticker] = (series, series_error)
-
-    changes, changes_err, _ = _fetch_with_retry(
-        lambda: client.get_event_fee_changes(event_ticker), max_retries, backoff_base_sec, sleep_fn
+        if not event:
+            event_error = f"event: {err or 'no event data'}"
+    series, series_error = fetch_series(
+        client, (event or {}).get("series_ticker"), series_cache, max_retries, backoff_base_sec, sleep_fn
     )
-    settings = resolve_fee_settings(
-        series,
-        changes,
-        now=time_fn(),
-        series_error=series_error,
-        fee_changes_error=f"fee_changes: {changes_err}" if changes_err else None,
-    )
-    if errors:
-        settings["fee_error"] = "; ".join(errors + ([settings["fee_error"]] if settings["fee_error"] else []))
-    return settings
+    return resolve_fee_settings(series, event, series_error=series_error, event_error=event_error)
 
 
 def capture_event_snapshot(
@@ -386,12 +366,15 @@ def capture_event_snapshot(
     backoff_base_sec: float = 1.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     time_fn: Callable[[], float] = time.time,
-    fee_settings: Optional[Dict[str, Any]] = None,
+    series: Optional[Dict[str, Any]] = None,
+    series_error: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """
     Captures one snapshot of an event's order books, fetched in sequence (not atomically).
-    fee_settings (from fetch_fee_settings) is saved as fee_type, fee_multiplier,
-    fee_source and fee_error; without it these are null / "unavailable".
+
+    Fees: the event's fee_type_override / fee_multiplier_override (from this snapshot's
+    event fetch, or the cached event if it failed) are resolved against the series fee
+    settings and saved as fee_type, fee_multiplier, fee_source and fee_error.
 
     Returns (snapshot, event_metadata). If the event metadata fetch fails, the last
     good metadata (cached_event) is reused and the error is saved in "event_error".
@@ -406,6 +389,16 @@ def capture_event_snapshot(
     if not event:
         event_error = event_error or "Event response had no event data"
         event = cached_event
+
+    fee_settings = resolve_fee_settings(
+        series,
+        event,
+        series_error=series_error,
+        event_error=(
+            f"event: {event_error}" + ("; fee override from last good event" if event else "")
+            if event_error else None
+        ),
+    )
 
     snapshot: Dict[str, Any] = {
         "timestamp": started_at,
@@ -494,11 +487,20 @@ def record_event_snapshots(
     if folder:
         os.makedirs(folder, exist_ok=True)
 
-    # Fee settings are fetched once at the start; changes during the recording are not picked up.
-    fee_settings = fetch_fee_settings(
-        client, event_ticker, max_retries=max_retries, backoff_base_sec=backoff_base_sec,
-        sleep_fn=sleep_fn, time_fn=time_fn,
+    # The series fee settings are fetched once, at the start (or at the first snapshot
+    # whose event fetch succeeds, if the event is unavailable now). The event's fee
+    # overrides are re-read from every snapshot's event fetch.
+    series: Optional[Dict[str, Any]] = None
+    series_error: Optional[str] = None
+    series_fetched = False
+    start_event, _, _ = _fetch_with_retry(
+        lambda: client.get_event(event_ticker), max_retries, backoff_base_sec, sleep_fn
     )
+    if start_event and start_event.get("series_ticker"):
+        series, series_error = fetch_series(
+            client, start_event["series_ticker"], None, max_retries, backoff_base_sec, sleep_fn
+        )
+        series_fetched = True
 
     repaired = ensure_trailing_newline(path)
     if repaired and verbose:
@@ -507,7 +509,7 @@ def record_event_snapshots(
     summary: Dict[str, Any] = {
         "path": path,
         "repaired_cut_off_line": repaired,
-        "fee_settings": fee_settings,
+        "fee_settings": None,
         "snapshots_saved": 0,
         "incomplete": 0,
         "max_fetch_spread_sec": None,
@@ -532,13 +534,23 @@ def record_event_snapshots(
                     summary["late_starts"] += 1
                     next_start = time_fn()
 
+                if not series_fetched and cached_event and cached_event.get("series_ticker"):
+                    series, series_error = fetch_series(
+                        client, cached_event["series_ticker"], None, max_retries, backoff_base_sec, sleep_fn
+                    )
+                    series_fetched = True
+
                 snapshot, event = capture_event_snapshot(
                     client, event_ticker, cached_event,
                     max_retries=max_retries, backoff_base_sec=backoff_base_sec,
-                    sleep_fn=sleep_fn, time_fn=time_fn, fee_settings=fee_settings,
+                    sleep_fn=sleep_fn, time_fn=time_fn,
+                    series=series, series_error=series_error,
                 )
                 if event:
                     cached_event = event
+                summary["fee_settings"] = {
+                    k: snapshot[k] for k in ("fee_type", "fee_multiplier", "fee_source", "fee_error")
+                }
 
                 f.write(json.dumps(snapshot) + "\n")
                 f.flush()

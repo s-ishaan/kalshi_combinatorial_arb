@@ -17,10 +17,6 @@ from fees import (
 )
 from solver import solve_combinatorial_arbitrage
 
-NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
-PAST = "2026-12-01T00:00:00Z"
-EARLIER = "2026-11-01T00:00:00Z"
-FUTURE = "2027-06-01T00:00:00Z"
 SERIES = {"ticker": "KXTEST", "fee_type": "quadratic", "fee_multiplier": 1}
 
 
@@ -177,48 +173,35 @@ class TestSolverFees(unittest.TestCase):
 
 
 class TestResolveFeeSettings(unittest.TestCase):
-    def test_series_only(self):
-        r = resolve_fee_settings(SERIES, [], NOW)
+    """Event fee overrides come from the event object; a null or absent field uses the series."""
+
+    def test_overrides_absent(self):
+        r = resolve_fee_settings(SERIES, {"event_ticker": "E"})
         self.assertEqual(r, {"fee_type": "quadratic", "fee_multiplier": 1, "fee_source": "series", "fee_error": None})
 
-    def test_override_applied(self):
-        changes = [{"fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": 0.5,
-                    "scheduled_ts": PAST}]
-        r = resolve_fee_settings(SERIES, changes, NOW)
+    def test_overrides_both_null(self):
+        r = resolve_fee_settings(SERIES, {"fee_type_override": None, "fee_multiplier_override": None})
+        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), ("quadratic", 1, "series"))
+
+    def test_overrides_set(self):
+        r = resolve_fee_settings(SERIES, {"fee_type_override": "quadratic_with_maker_fees",
+                                          "fee_multiplier_override": 0.5})
         self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]),
                          ("quadratic_with_maker_fees", 0.5, "event_override"))
 
-    def test_one_null_field_uses_series_value(self):
-        changes = [{"fee_type_override": None, "fee_multiplier_override": 0.25, "scheduled_ts": PAST}]
-        r = resolve_fee_settings(SERIES, changes, NOW)
-        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]),
-                         ("quadratic", 0.25, "event_override"))
+    def test_override_partly_null(self):
+        r = resolve_fee_settings(SERIES, {"fee_type_override": None, "fee_multiplier_override": 0.25})
+        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), ("quadratic", 0.25, "event_override"))
+        r = resolve_fee_settings(SERIES, {"fee_type_override": "flat", "fee_multiplier_override": None})
+        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), ("flat", 1, "event_override"))
 
-    def test_override_cleared_by_nulls(self):
-        """The latest past change has both fields null: the override is cleared."""
-        changes = [
-            {"fee_type_override": "flat", "fee_multiplier_override": 2.0, "scheduled_ts": EARLIER},
-            {"fee_type_override": None, "fee_multiplier_override": None, "scheduled_ts": PAST},
-        ]
-        r = resolve_fee_settings(SERIES, changes, NOW)
-        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), ("quadratic", 1, "series"))
-
-    def test_future_change_ignored(self):
-        changes = [
-            {"fee_type_override": None, "fee_multiplier_override": 0.5, "scheduled_ts": EARLIER},
-            {"fee_type_override": "flat", "fee_multiplier_override": 3.0, "scheduled_ts": FUTURE},
-        ]
-        r = resolve_fee_settings(SERIES, changes, NOW)
-        self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]),
-                         ("quadratic", 0.5, "event_override"))
-
-    def test_failed_fee_changes_call_uses_series(self):
-        r = resolve_fee_settings(SERIES, None, NOW, fee_changes_error="fee_changes: HTTP 500")
+    def test_event_unavailable_uses_series(self):
+        r = resolve_fee_settings(SERIES, None, event_error="event: HTTP 500")
         self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), ("quadratic", 1, "series"))
         self.assertIn("HTTP 500", r["fee_error"])
 
     def test_everything_unavailable(self):
-        r = resolve_fee_settings(None, None, NOW, series_error="series: timeout", fee_changes_error="fee_changes: timeout")
+        r = resolve_fee_settings(None, None, series_error="series: timeout", event_error="event: timeout")
         self.assertEqual((r["fee_type"], r["fee_multiplier"], r["fee_source"]), (None, None, "unavailable"))
         self.assertIn("series: timeout", r["fee_error"])
 

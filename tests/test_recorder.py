@@ -71,29 +71,29 @@ class MockClient:
     Each book fetch takes fetch_sec of fake time.
     """
 
-    def __init__(self, clock, failures=None, fetch_sec=0.5, series=None, fee_changes=None):
+    def __init__(self, clock, failures=None, fetch_sec=0.5, series=None, event_overrides=None):
         self.clock = clock
         self.failures = {k: (v if v == "always" else list(v)) for k, v in (failures or {}).items()}
         self.fetch_sec = fetch_sec
         self.book_calls = {}
         self.series = series if series is not None else {"ticker": "TEST", "fee_type": "quadratic", "fee_multiplier": 1}
-        # fee_changes: a list, or an Exception instance to raise on every call
-        self.fee_changes = fee_changes if fee_changes is not None else []
-        self.fee_change_calls = 0
+        # event_overrides: list of dicts merged into successive get_event responses
+        # (the last one repeats); None leaves the override fields absent.
+        self.event_overrides = list(event_overrides or [])
+        self.event_calls = 0
         self.series_calls = 0
 
     def get_event(self, event_ticker):
-        return json.loads(json.dumps(EVENT))
+        event = json.loads(json.dumps(EVENT))
+        if self.event_overrides:
+            idx = min(self.event_calls, len(self.event_overrides) - 1)
+            event.update(self.event_overrides[idx])
+        self.event_calls += 1
+        return event
 
     def get_series(self, series_ticker):
         self.series_calls += 1
         return dict(self.series)
-
-    def get_event_fee_changes(self, event_ticker):
-        self.fee_change_calls += 1
-        if isinstance(self.fee_changes, Exception):
-            raise self.fee_changes
-        return list(self.fee_changes)
 
     def get_orderbook(self, ticker):
         self.book_calls[ticker] = self.book_calls.get(ticker, 0) + 1
@@ -243,29 +243,37 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(summary["snapshots_saved"], 2)
         self.assertEqual(len(read_jsonl(path)), 2)
 
-    def test_fee_settings_fetched_once_and_saved(self):
-        """Series fee settings and the event override are fetched once and saved per snapshot."""
+    def test_series_fetched_once_and_overrides_absent(self):
+        """The series is fetched once; with no event overrides the series values are saved."""
         path = os.path.join(self.tmpdir, "rec.jsonl")
-        client = MockClient(self.clock, fee_changes=[
-            {"fee_type_override": None, "fee_multiplier_override": 0.5, "scheduled_ts": "1970-01-01T00:00:00Z"},  # before the fake clock
-        ])
+        client = MockClient(self.clock)
         summary = self.record(client, path, count=3)
-        self.assertEqual((client.series_calls, client.fee_change_calls), (1, 1))
+        self.assertEqual(client.series_calls, 1)
         for snap in read_jsonl(path):
-            self.assertEqual(snap["fee_type"], "quadratic")
-            self.assertEqual(snap["fee_multiplier"], 0.5)
-            self.assertEqual(snap["fee_source"], "event_override")
+            self.assertEqual((snap["fee_type"], snap["fee_multiplier"], snap["fee_source"]), ("quadratic", 1, "series"))
             self.assertIsNone(snap["fee_error"])
-        self.assertEqual(summary["fee_settings"]["fee_source"], "event_override")
+        self.assertEqual(summary["fee_settings"]["fee_source"], "series")
 
-    def test_failed_fee_changes_call_falls_back_to_series(self):
+    def test_event_override_resolved_every_snapshot(self):
+        """
+        Overrides are re-read from each snapshot's event fetch, so a change mid-recording is
+        picked up. get_event calls: #0 at start, then one per snapshot (#1, #2, #3).
+        """
         path = os.path.join(self.tmpdir, "rec.jsonl")
-        client = MockClient(self.clock, fee_changes=RuntimeError("Kalshi API HTTP 500"))
-        self.record(client, path, count=1)
-        self.assertEqual(client.fee_change_calls, 4)  # 1 + 3 retries
-        snap = read_jsonl(path)[0]
-        self.assertEqual((snap["fee_type"], snap["fee_multiplier"], snap["fee_source"]), ("quadratic", 1, "series"))
-        self.assertIn("HTTP 500", snap["fee_error"])
+        client = MockClient(self.clock, event_overrides=[
+            {},                                                                     # start
+            {},                                                                     # snapshot 1: absent
+            {"fee_type_override": None, "fee_multiplier_override": 0.5},            # snapshot 2: partly null
+            {"fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": 0.25},  # snapshot 3: set
+        ])
+        self.record(client, path, count=3)
+        self.assertEqual(client.series_calls, 1)
+        got = [(s["fee_type"], s["fee_multiplier"], s["fee_source"]) for s in read_jsonl(path)]
+        self.assertEqual(got, [
+            ("quadratic", 1, "series"),
+            ("quadratic", 0.5, "event_override"),
+            ("quadratic_with_maker_fees", 0.25, "event_override"),
+        ])
 
     def test_cut_off_line_then_append(self):
         """A file whose last line was cut off gets a newline before the next snapshot is appended."""

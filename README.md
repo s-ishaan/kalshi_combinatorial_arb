@@ -2,7 +2,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests: passing](https://img.shields.io/badge/tests-58%2F58%20passing-brightgreen.svg)]()
+[![Tests: passing](https://img.shields.io/badge/tests-57%2F57%20passing-brightgreen.svg)]()
 
 A quantitative trading engine and replay harness for **mutually exclusive basket arbitrage**: buying one YES contract on every outcome of a mutually exclusive, collectively exhaustive event (e.g., on Kalshi or Polymarket) when the basket costs less than the $1.00 it is guaranteed to pay.
 
@@ -69,7 +69,7 @@ $$\sum_{m=0}^{M-1} \min \left( p_{m, \text{ask}} + \text{fee}(p_{m, \text{ask}})
 
 **Kalshi taker fee.** Kalshi's fee schedule (effective July 7, 2026) prices the general trading fee by contract price, not as a flat amount:
 $$\text{fee}(P) = M \cdot 0.07 \cdot P \, (1 - P) \quad \text{per contract}$$
-where $P$ is the canonical YES price and $M$ is the series fee multiplier (or an event override; `fee_multiplier` on `GET /series/<ticker>`, overrides via `GET /events/fee_changes`). The fee peaks at $0.0175 per contract at $P = 0.50$ and falls to $0.000693 at $0.01 or $0.99; a NO fill at $1 - P$ pays the same fee as a YES fill at $P$. All quadratic fee types (`quadratic`, `quadratic_with_maker_fees`, `quadratic_with_combo_maker_fees`) charge a liquidity taker this formula; `flat` and unknown types are not modelled and are skipped.
+where $P$ is the canonical YES price and $M$ is the series fee multiplier (or an event override; `fee_multiplier` on `GET /series/<ticker>`, overrides via `fee_type_override` / `fee_multiplier_override` on `GET /events/<ticker>`, where a null field uses the series value). The fee peaks at $0.0175 per contract at $P = 0.50$ and falls to $0.000693 at $0.01 or $0.99; a NO fill at $1 - P$ pays the same fee as a YES fill at $P$. All quadratic fee types (`quadratic`, `quadratic_with_maker_fees`, `quadratic_with_combo_maker_fees`) charge a liquidity taker this formula; `flat` and unknown types are not modelled and are skipped.
 
 **Rounding** ([docs.kalshi.com/getting_started/fee_rounding](https://docs.kalshi.com/getting_started/fee_rounding)). The LP uses the unrounded fee. After solving, each outcome is treated as one order across its price levels:
 $$\text{fill fee} = \lceil M \cdot 0.07 \cdot C \cdot P (1-P) \rceil_{\$0.000001}, \qquad \text{order outlay} = \Big\lceil \textstyle\sum (C \cdot P + \text{fill fee}) \Big\rceil_{\text{balance precision}}$$
@@ -165,7 +165,7 @@ cp .env.example .env
 ---
 
 ### 2. One-Command Full Showcase (Recommended)
-To run the **entire suite in sequence** (58 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
+To run the **entire suite in sequence** (57 unit tests $\to$ synthetic fixture replay $\to$ capacity curve benchmark $\to$ live Kalshi scan):
 
 ```bash
 ./run.sh
@@ -237,7 +237,7 @@ python3 main.py --mode replay --dataset data/recorded/KXHIGHNY-26DEC22_2026-12-2
 ```
 Replay headings come from each snapshot's `source` key: `SYNTHETIC FIXTURE` (`"synthetic"`), `KALSHI RECORDING` (`"kalshi_live"`), or `UNKNOWN SOURCE` (missing, mixed or other).
 
-Fees: at the start of a recording the recorder fetches the series fee settings and any event fee override (with the same retries) and saves the values used in every snapshot as `fee_type`, `fee_multiplier` and `fee_source` (`"event_override"`, `"series"` or `"unavailable"`, with any error in `fee_error`). **Fee changes that take effect during a recording are not picked up.** Replay uses the saved values and never calls the network; if they are missing (as in the synthetic fixture and older recordings) it prints `fee multiplier: assumed 1.0; fee type: assumed quadratic`, and it skips and counts snapshots with an unsupported fee type. The live scanner fetches the series settings once per series and overrides once per event.
+Fees: the recorder fetches the series fee settings once, at the start, and re-reads the event's fee overrides (`fee_type_override`, `fee_multiplier_override`) from every snapshot's event fetch, so an event override that changes during a recording is picked up from the next snapshot. A change to the series' own fee settings during a recording is not. It saves the values used in every snapshot as `fee_type`, `fee_multiplier` and `fee_source` (`"event_override"`, `"series"` or `"unavailable"`, with any error in `fee_error`). Replay uses the saved values and never calls the network; if they are missing (as in the synthetic fixture and older recordings) it prints `fee multiplier: assumed 1.0; fee type: assumed quadratic`, and it skips and counts snapshots with an unsupported fee type. The live scanner fetches the series settings once per series and each event's overrides from `GET /events/<ticker>`.
 
 #### D. Run Benchmark Simulation (Capacity Curve Analysis)
 Simulates an FOMC rate decision market and prints the diminishing marginal returns curve:
@@ -270,12 +270,12 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 # or: make test
 ```
 
-All 58 unit tests verify:
+All 57 unit tests verify:
 * Direct vs. synthetic contract mapping ($1.00 - p$).
 * Price-level depth aggregation.
 * LP optimization, budget capping, and missing-outcome rejection.
 * Kalshi taker fee at 0.01 / 0.50 / 0.99, YES/NO symmetry, multipliers, order-level rounding and the post-rounding profit and hurdle recheck.
-* Fee types (flat refused, missing assumed quadratic) and event fee overrides (applied, cleared, future, failed call).
+* Fee types (flat refused, missing assumed quadratic) and event fee overrides read from the event object (set, partly null, absent, unavailable, changed mid-recording).
 * Latency decay mathematical properties.
 * Kalshi JSON order book parsing and replay harness execution.
 * Recorder append, retry/backoff, permanent-failure handling and start-to-start timing (mocked client).

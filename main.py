@@ -196,7 +196,8 @@ def run_live_scanner(limit: int = 5) -> None:
         print(f"[{idx}] {ticker}: {title}")
         print(f"    Constituent Markets: {len(markets)}")
 
-        fee = fetch_fee_settings(client, ticker, e.get("series_ticker"), series_cache=series_cache)
+        # Fee overrides are read from the event object itself (GET /events/<ticker>).
+        fee = fetch_fee_settings(client, ticker, series_cache=series_cache)
         if not is_supported_fee_type(fee["fee_type"]):
             print(f"    [Fees]: unsupported fee type {fee['fee_type']!r}; skipping event.")
             print("-" * 76)
