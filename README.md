@@ -23,6 +23,23 @@ slippage) is assumed, not measured. So this shows the method, not a tradable edg
 
 ρ is the chance that one draw decides every leg's fill (ρ = 1: all legs fill or none do).
 
+## Live results
+
+One recording of `KXHIGHNY-26DEC23` (New York's high on Dec 23, 2026): 6,166 snapshots over 17.15
+hours. **Gaps existed before fees, but never after them.** Edges are top of book, per $1 set:
+
+| Basket | Fees | Best | Median | Positive snapshots | Runs | Longest run |
+|---|---|---|---|---|---|---|
+| YES | before | +$0.0100 | −$0.0400 | 3 | 1 | 20 s |
+| YES | after | −$0.0283 | −$0.0837 | 0 | 0 | – |
+| NO | before | +$0.0300 | −$0.0200 | 613 | 15 | 2,500 s |
+| NO | after | −$0.0067 | −$0.0604 | 0 | 0 | – |
+
+Limits: this is one event on one day, with a snapshot every 10 seconds (longest gap 98 s) and books
+fetched one after another. Whole-degree coverage is assumed from settlement history. The recording
+has no fee settings, so the standard taker fee is assumed. It stopped at 3:45 PM ET, before the
+market closed. The raw recording isn't in the repo; `scripts/edge_summary.py` made the table from it.
+
 ## The two baskets
 
 **YES basket.** Buy one YES on every outcome. If exactly one outcome resolves YES, the basket pays
@@ -110,8 +127,8 @@ with independent legs.
 
 ## Known limitations
 
-- **No evidence of an edge.** The replay fixture is synthetic, and the live scans run so far found
-  no positive edge.
+- **No evidence of an edge.** The replay fixture is synthetic. The live scans run so far and the
+  one [live recording](#live-results) found no positive edge after fees.
 - **Assumed execution.** Latency, half-life, queue haircut, leg correlation and unwind slippage are
   not measured.
 - **Simple fill model.** Legs fill completely or not at all, missed legs are never chased, and
@@ -145,6 +162,7 @@ data/synthetic_replay_sp500.jsonl   Synthetic fixture: 25 1-minute snapshots
 data/coverage_allowlist.json        Hand-checked exhaustive events (empty)
 data/recorded/                      Your recordings (gitignored)
 scripts/make_synthetic_replay.py    Regenerates the fixture
+scripts/edge_summary.py             Edge before and after fees in a recording
 docs/METHODOLOGY.md                 How everything above works
 tests/             Unit tests (no network)
 Makefile, run.sh   Shortcuts
