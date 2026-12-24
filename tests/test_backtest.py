@@ -95,6 +95,7 @@ class TestBacktest(unittest.TestCase):
         self.assertEqual([round(s["net_pnl"], 2) for s in curve], [6.20, 10.48, 14.76])
         marginal_arocs = [step["marginal_aroc"] for step in curve]
         self.assertAlmostEqual(marginal_arocs[0], 95.0840, places=2)
+        self.assertAlmostEqual(curve[0]["aroc"], 95.0840, places=2)
         self.assertAlmostEqual(marginal_arocs[1], 34.1689, places=2)
         self.assertAlmostEqual(marginal_arocs[2], 34.1689, places=2)
 
